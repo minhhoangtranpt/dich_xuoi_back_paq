@@ -67,10 +67,10 @@ function renderForwardPage() {
             <table class="w-full min-w-[780px] border-collapse table-fixed">
               <thead>
                 <tr class="bg-sky-100/90 text-sky-950 text-xs sm:text-sm font-bold uppercase tracking-wide border-b border-slate-300">
-                  <th class="w-12 py-3 px-2 text-center border-r border-slate-300 bg-slate-100 text-slate-600">#</th>
-                  <th class="w-[34%] py-3 px-3.5 text-left border-r border-slate-300">Tiếng Anh</th>
-                  <th class="w-[40%] py-3 px-3.5 text-left border-r border-slate-300">Tiếng Việt</th>
-                  <th class="w-[26%] py-3 px-3.5 text-left">Ghi chú</th>
+                  <th class="w-14 py-3 px-2 text-center border-r border-slate-300 bg-slate-100 text-slate-600">STT</th>
+                  <th class="w-[34%] py-3 px-3.5 text-left border-r border-slate-300">TIẾNG ANH</th>
+                  <th class="w-[40%] py-3 px-3.5 text-left border-r border-slate-300">TIẾNG VIỆT</th>
+                  <th class="w-[26%] py-3 px-3.5 text-left">GHI CHÚ</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-300 text-sm sm:text-base">
@@ -100,7 +100,7 @@ function renderForwardPage() {
                           data-bind-forward="${id}:note"
                           oninput="updateForwardField('${id}', 'note', this.value); autoResizeTextarea(this)"
                           onblur="flushAutoSaveForwardDrafts()"
-                          class="w-full px-3 py-2.5 text-left text-sm leading-relaxed bg-transparent text-slate-700 focus:outline-none resize-none overflow-hidden block"
+                          class="w-full px-3 py-2.5 text-left text-sm sm:text-base leading-relaxed bg-transparent text-slate-700 focus:outline-none resize-none overflow-hidden block"
                         >${escapeHtml(getForwardFieldValue(id, 'note'))}</textarea>
                       </td>
                     </tr>
