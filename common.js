@@ -69,6 +69,11 @@ export const ROLE_LABELS = {
   forward: 'Dịch giả xuôi'
 };
 
+// Danh sách Email mặc định luôn được phép đăng nhập trang Điều phối viên
+export const ALLOWED_COORDINATOR_EMAILS = [
+  'hoangtran1483@gmail.com'
+];
+
 export const DEFAULT_SOURCE_ITEMS = [
   { id: 'TITLE', group: 'A', groupLabel: 'Tiêu đề & Hướng dẫn', source: 'Back Pain Attitudes Questionnaire - 10 item' },
   { id: 'INST_1', group: 'A', groupLabel: 'Tiêu đề & Hướng dẫn', source: 'Please answer all questions' },
@@ -441,6 +446,7 @@ export function initPageAuth(pageKey, renderCallback) {
 
 async function resolveUserProfileAndRoute(user) {
   const emailLower = (user.email || '').trim().toLowerCase();
+  const isAllowedCoordinatorEmail = ALLOWED_COORDINATOR_EMAILS.includes(emailLower);
   const snap = await getDocs(getAccountsCol());
   const allAccounts = [];
   snap.forEach(d => allAccounts.push({ id: d.id, ...d.data() }));
@@ -450,7 +456,7 @@ async function resolveUserProfileAndRoute(user) {
   );
 
   if (currentPageKey === 'coordinator') {
-    if (!matched && allAccounts.length === 0) {
+    if (!matched && (isAllowedCoordinatorEmail || allAccounts.length === 0)) {
       matched = {
         id: user.uid,
         authUid: user.uid,
@@ -464,6 +470,15 @@ async function resolveUserProfileAndRoute(user) {
       };
       await setDoc(getAccountDoc(user.uid), matched, { merge: true });
       allAccounts.push(matched);
+    } else if (matched && isAllowedCoordinatorEmail && normalizeRole(matched.role) !== 'coordinator') {
+      matched.role = 'coordinator';
+      matched.authUid = user.uid;
+      matched.profileCompleted = true;
+      await setDoc(getAccountDoc(matched.id), {
+        role: 'coordinator',
+        authUid: user.uid,
+        profileCompleted: true
+      }, { merge: true });
     }
 
     if (!matched || normalizeRole(matched.role) !== 'coordinator') {
@@ -832,6 +847,22 @@ export function hasItemDraft(id) {
   return Boolean(state.itemDrafts[id] && Object.keys(state.itemDrafts[id]).length > 0);
 }
 
+export function getDirtyItemIds() {
+  return Object.keys(state.itemDrafts).filter(id => hasItemDraft(id));
+}
+
+export function updateDraftToolbarUI() {
+  const dirtyCount = getDirtyItemIds().length;
+  const saveAllBtn = document.getElementById('btn-save-all-drafts');
+  if (saveAllBtn) {
+    saveAllBtn.disabled = dirtyCount === 0;
+    saveAllBtn.textContent = dirtyCount > 0 ? `Lưu thay đổi (${dirtyCount})` : 'Đã lưu tất cả';
+    saveAllBtn.className = dirtyCount > 0
+      ? 'px-4 py-2 text-sm font-bold rounded-xl bg-sky-500 hover:bg-sky-600 text-white shadow-sm transition'
+      : 'px-4 py-2 text-sm font-semibold rounded-xl bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed transition';
+  }
+}
+
 export function updateForwardField(id, prop, value) {
   if (!state.items[id]) return;
   const myKey = getMyTranslatorKey();
@@ -845,13 +876,86 @@ export function updateForwardField(id, prop, value) {
     state.itemDrafts[id][prop] = value;
   }
 
-  const bar = document.getElementById(`save-bar-${id}`);
-  if (!bar) return;
   const dirty = hasItemDraft(id);
-  const badge = bar.querySelector('[data-dirty-badge]');
-  const saveBtn = bar.querySelector('[data-save-btn]');
-  if (badge) badge.classList.toggle('hidden', !dirty);
-  if (saveBtn) saveBtn.disabled = !dirty;
+  const bar = document.getElementById(`save-bar-${id}`);
+  if (bar) {
+    const badge = bar.querySelector('[data-dirty-badge]');
+    const saveBtn = bar.querySelector('[data-save-btn]');
+    if (badge) badge.classList.toggle('hidden', !dirty);
+    if (saveBtn) saveBtn.disabled = !dirty;
+  }
+
+  // Cập nhật trực tiếp trạng thái dòng trong bảng Excel mà không làm mất con trỏ gõ
+  const rowEl = document.querySelector(`tr[data-forward-row="${id}"]`);
+  if (rowEl) {
+    rowEl.classList.toggle('bg-amber-50/60', dirty);
+  }
+  const statusDot = document.getElementById(`row-dirty-dot-${id}`);
+  if (statusDot) {
+    statusDot.classList.toggle('hidden', !dirty);
+  }
+
+  updateDraftToolbarUI();
+}
+
+export async function saveAllForwardDrafts() {
+  const dirtyIds = getDirtyItemIds();
+  if (dirtyIds.length === 0) {
+    showToast('Không có thay đổi nào cần lưu.', 'info');
+    return;
+  }
+  if (!isCloudReady()) {
+    showToast('Chưa kết nối máy chủ dữ liệu.', 'error');
+    return;
+  }
+
+  const saveAllBtn = document.getElementById('btn-save-all-drafts');
+  if (saveAllBtn) {
+    saveAllBtn.disabled = true;
+    saveAllBtn.textContent = 'Đang lưu...';
+  }
+
+  const myKey = getMyTranslatorKey();
+  const nowIso = new Date().toISOString();
+  const itemsPatch = {};
+
+  dirtyIds.forEach(id => {
+    const prevEntry = getSavedForwardEntry(myKey, id);
+    const draft = state.itemDrafts[id] || {};
+    itemsPatch[id] = {
+      text: 'text' in draft ? draft.text : (prevEntry.text || ''),
+      note: 'note' in draft ? draft.note : (prevEntry.note || ''),
+      updatedAt: nowIso
+    };
+  });
+
+  const payload = {
+    translatorId: myKey,
+    translatorName: formatFullNameWithDegree(state.currentUser && state.currentUser.name, state.currentUser && state.currentUser.degree) || (state.currentUser && state.currentUser.email) || '',
+    translatorEmail: (fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '',
+    updatedAt: nowIso,
+    items: itemsPatch
+  };
+
+  try {
+    await setDoc(getForwardDraftDoc(myKey), payload, { merge: true });
+    if (!state.forwardDraftsByUser[myKey]) state.forwardDraftsByUser[myKey] = { id: myKey, items: {} };
+    if (!state.forwardDraftsByUser[myKey].items) state.forwardDraftsByUser[myKey].items = {};
+    Object.assign(state.forwardDraftsByUser[myKey].items, itemsPatch);
+    dirtyIds.forEach(id => delete state.itemDrafts[id]);
+    triggerRender();
+    showToast(`Đã lưu thay đổi của ${dirtyIds.length} mục thành công.`, 'success');
+  } catch (err) {
+    console.error('Error saving all forward drafts:', err);
+    updateDraftToolbarUI();
+    showToast('Lỗi lưu dữ liệu lên hệ thống.', 'error');
+  }
+}
+
+export function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.max(el.scrollHeight, 56)}px`;
 }
 
 export function confirmSaveItemDraft(id, afterSave = null) {
@@ -1586,6 +1690,8 @@ export function registerCommonWindowHandlers(extraHandlers = {}) {
     nextItem,
     goToItem,
     updateForwardField,
+    saveAllForwardDrafts,
+    autoResizeTextarea,
     confirmSaveItemDraft,
     confirmSubmitForwardTranslation,
     downloadSubmittedTranslationExcel,
