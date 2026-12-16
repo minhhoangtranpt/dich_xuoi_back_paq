@@ -695,13 +695,14 @@ function startRealtimeListeners() {
       const list = [];
       snap.forEach(d => {
         const rec = { id: d.id, ...d.data() };
-        const isForwardRec = !rec.roleKey || rec.roleKey === 'forward' || rec.roleKey === 't1' || rec.roleKey === 't2';
+        const rk = String(rec.roleKey || '').trim().toLowerCase();
+        const isForwardRec = !rk || rk === 'forward' || rk === 't1' || rk === 't2';
         if (!isForwardRec) return;
 
         if (!isCoord) {
           const recEmail = String(rec.submittedByEmail || '').trim().toLowerCase();
           const isMine =
-            (rec.translatorKey && rec.translatorKey === myKey) ||
+            (rec.translatorKey && (rec.translatorKey === myKey || (fbUser && rec.translatorKey === fbUser.uid))) ||
             (rec.submittedByUid && fbUser && rec.submittedByUid === fbUser.uid) ||
             (recEmail && recEmail === myEmail);
           if (!isMine) return;
@@ -710,21 +711,42 @@ function startRealtimeListeners() {
       });
       list.sort((a, b) => getTimestampMs(b.serverTimestamp || b.submittedAt) - getTimestampMs(a.serverTimestamp || a.submittedAt));
       state.forwardSubmissions = list;
-      if (state.currentUser) smartRefreshUI();
+      if (state.currentUser) {
+        smartRefreshUI();
+        const modal = document.getElementById('submitted-preview-modal');
+        if (modal && !modal.classList.contains('hidden')) {
+          renderSubmittedModalContent();
+        }
+      }
     },
-    (err) => console.error('Submission history snapshot error:', err)
+    (err) => {
+      console.error('Submission history snapshot error:', err);
+      showToast('Không thể tải lịch sử bản dịch đã gửi từ hệ thống.', 'error');
+    }
   );
 
   activeUnsubscribers = [unsubAccounts, unsubItems, unsubDrafts, unsubSubmissionHistory];
 }
+export function getForwardSubmissionsForUser(translatorKey, email = '', uid = '') {
+  const cleanKey = String(translatorKey || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanUid = String(uid || '').trim();
+  return state.forwardSubmissions.filter(sub => {
+    const subEmail = String(sub.submittedByEmail || '').trim().toLowerCase();
+    return (
+      (cleanKey && (sub.translatorKey === cleanKey || sub.submittedByUid === cleanKey)) ||
+      (cleanUid && (sub.submittedByUid === cleanUid || sub.translatorKey === cleanUid)) ||
+      (cleanEmail && subEmail === cleanEmail)
+    );
+  });
+}
 
-function smartRefreshUI() {
-  const activeEl = document.activeElement;
-  const isTyping = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT');
-  if (!isTyping) {
-    triggerRender();
-    return;
-  }
+export function getMyForwardSubmissions() {
+  const myKey = getMyTranslatorKey();
+  const myEmail = ((fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '').trim().toLowerCase();
+  const myUid = (fbUser && fbUser.uid) || (state.currentUser && state.currentUser.authUid) || '';
+  return getForwardSubmissionsForUser(myKey, myEmail, myUid);
+}
   const myKey = getMyTranslatorKey();
   document.querySelectorAll('[data-bind-forward]').forEach(el => {
     if (el === activeEl) return;
@@ -1611,34 +1633,33 @@ export function buildSubmittedListHTML(submissionsList) {
               </div>
               <div class="flex items-center gap-2 flex-wrap">
                 ${isComplete ? `
-                  <button type="button" onclick="event.preventDefault(); event.stopPropagation(); downloadSubmittedTranslationExcel('${escapeAttr(sub.id)}')" class="px-2.5 py-1 rounded-lg text-xs font-semibold border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition">
-                    Tải Excel
-                  </button>
-                ` : ''}
-                <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  ${compCnt}/${totalCnt} mục
-                </span>
-              </div>
-            </summary>
+function matchesSubmissionFilter(sub, filterKey) {
+  if (!filterKey || filterKey === 'ALL') return true;
+  const keyLower = String(filterKey).trim().toLowerCase();
+  const subKey = String(sub.translatorKey || '').trim();
+  const subUid = String(sub.submittedByUid || '').trim();
+  const subEmail = String(sub.submittedByEmail || '').trim().toLowerCase();
+  const subBy = String(sub.submittedBy || '').trim().toLowerCase();
 
-            <div class="p-4 sm:p-5 overflow-x-auto border-t border-sky-100">
-              <table class="w-full border-collapse text-sm">
-                <thead>
-                  <tr class="bg-sky-50 border-b border-sky-200 text-xs uppercase tracking-wider text-sky-900">
-                    <th class="py-2.5 px-3 text-center w-14">STT</th>
-                    <th class="py-2.5 px-3 text-left">Bản gốc Tiếng Anh</th>
-                    <th class="py-2.5 px-3 text-left">Bản dịch Tiếng Việt</th>
-                    <th class="py-2.5 px-3 text-left">Ghi chú</th>
-                  </tr>
-                </thead>
-                <tbody>${rowsHtml}</tbody>
-              </table>
-            </div>
-          </details>
-        `;
-      }).join('')}
-    </div>
-  `;
+  if (subKey === filterKey || subUid === filterKey || subEmail === keyLower || subBy === keyLower) {
+    return true;
+  }
+
+  // Nếu filterKey là ID tài khoản trên trang Điều phối viên, đối chiếu thêm theo email & authUid của tài khoản đó
+  const matchedAcc = state.accounts.find(a =>
+    a.id === filterKey ||
+    a.authUid === filterKey ||
+    String(a.email || '').trim().toLowerCase() === keyLower
+  );
+  if (matchedAcc) {
+    const accEmail = String(matchedAcc.email || '').trim().toLowerCase();
+    return (
+      (matchedAcc.id && subKey === matchedAcc.id) ||
+      (matchedAcc.authUid && (subUid === matchedAcc.authUid || subKey === matchedAcc.authUid)) ||
+      (accEmail && subEmail === accEmail)
+    );
+  }
+  return false;
 }
 
 function renderSubmittedModalContent() {
@@ -1647,7 +1668,7 @@ function renderSubmittedModalContent() {
   if (!bodyEl) return;
 
   const isCoord = isCoordinatorUser();
-  if (!isCoord) {
+  if (!isCoord || currentSubmittedModalFilterKey === 'MINE') {
     if (titleEl) titleEl.textContent = 'Lịch sử bản dịch xuôi đã gửi của tôi';
     bodyEl.innerHTML = buildSubmittedListHTML(getMyForwardSubmissions());
     return;
@@ -1656,10 +1677,7 @@ function renderSubmittedModalContent() {
   if (titleEl) titleEl.textContent = 'Lịch sử các bản dịch xuôi đã gửi';
   const filtered = currentSubmittedModalFilterKey === 'ALL'
     ? state.forwardSubmissions
-    : state.forwardSubmissions.filter(s =>
-        s.translatorKey === currentSubmittedModalFilterKey ||
-        String(s.submittedByEmail || '').toLowerCase() === currentSubmittedModalFilterKey.toLowerCase()
-      );
+    : state.forwardSubmissions.filter(s => matchesSubmissionFilter(s, currentSubmittedModalFilterKey));
 
   const uniqueTranslators = [];
   const seen = new Set();
@@ -1682,7 +1700,7 @@ function renderSubmittedModalContent() {
       </button>
       ${uniqueTranslators.map(t => {
         const active = currentSubmittedModalFilterKey === t.key;
-        const cnt = state.forwardSubmissions.filter(s => (s.translatorKey || String(s.submittedByEmail || '').toLowerCase() || s.submittedBy || 'unknown') === t.key).length;
+        const cnt = state.forwardSubmissions.filter(s => matchesSubmissionFilter(s, t.key)).length;
         return `
           <button type="button" onclick="switchSubmittedModalFilter('${escapeAttr(t.key)}')" class="px-3 py-1.5 text-xs font-semibold rounded-xl border transition ${
             active
@@ -1700,7 +1718,11 @@ function renderSubmittedModalContent() {
 }
 
 export function openSubmittedModal(filterKey = 'ALL') {
-  currentSubmittedModalFilterKey = isCoordinatorUser() ? (filterKey || 'ALL') : 'MINE';
+  if (!isCoordinatorUser() || filterKey === 'MINE') {
+    currentSubmittedModalFilterKey = 'MINE';
+  } else {
+    currentSubmittedModalFilterKey = filterKey || 'ALL';
+  }
   renderSubmittedModalContent();
   openModal('submitted-preview-modal');
 }
