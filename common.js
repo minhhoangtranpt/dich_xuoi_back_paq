@@ -1020,7 +1020,7 @@ export async function flushAutoSaveForwardDrafts() {
 export function autoResizeTextarea(el) {
   if (!el) return;
   el.style.height = 'auto';
-  el.style.height = `${Math.max(el.scrollHeight, 56)}px`;
+  el.style.height = `${el.scrollHeight}px`;
 }
 
 export function confirmSaveItemDraft(id, afterSave = null) {
