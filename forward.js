@@ -81,26 +81,26 @@ function renderForwardPage() {
                   const isDone = currentText.trim().length > 0;
                   return `
                     <tr data-forward-row="${id}" class="bg-white hover:bg-sky-50/30 transition-colors">
-                      <td class="py-2.5 px-2 text-center align-top border-r border-slate-300 bg-slate-50/90 select-none">
+                      <td class="py-2.5 px-2 text-center align-middle border-r border-slate-300 bg-slate-50/90 select-none">
                         <div id="row-num-${id}" class="text-xs font-bold ${isDone ? 'text-emerald-700' : 'text-slate-500'}">${itemNo}</div>
                       </td>
-                      <td class="py-2.5 px-3.5 align-top border-r border-slate-300 bg-slate-50/40 text-sky-950 leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(toSentenceCase(stripLeadingNumber(item.source)))}</td>
-                      <td class="p-0 align-top border-r border-slate-300">
+                      <td class="py-2.5 px-3.5 text-left align-middle border-r border-slate-300 bg-slate-50/40 text-sky-950 leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(toSentenceCase(stripLeadingNumber(item.source)))}</td>
+                      <td onclick="this.querySelector('textarea')?.focus()" class="p-0 text-left align-middle border-r border-slate-300 cursor-text focus-within:bg-sky-50/40 focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
                         <textarea
-                          rows="2"
+                          rows="1"
                           data-bind-forward="${id}:text"
                           oninput="updateForwardField('${id}', 'text', this.value); autoResizeTextarea(this)"
                           onblur="flushAutoSaveForwardDrafts()"
-                          class="w-full min-h-[3.5rem] px-3 py-2.5 text-sm sm:text-base leading-relaxed bg-transparent text-sky-950 focus:bg-sky-50/40 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-sky-400 resize-none block"
+                          class="w-full px-3 py-2.5 text-left text-sm sm:text-base leading-relaxed bg-transparent text-sky-950 focus:outline-none resize-none overflow-hidden block"
                         >${escapeHtml(currentText)}</textarea>
                       </td>
-                      <td class="p-0 align-top">
+                      <td onclick="this.querySelector('textarea')?.focus()" class="p-0 text-left align-middle cursor-text focus-within:bg-sky-50/40 focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
                         <textarea
-                          rows="2"
+                          rows="1"
                           data-bind-forward="${id}:note"
                           oninput="updateForwardField('${id}', 'note', this.value); autoResizeTextarea(this)"
                           onblur="flushAutoSaveForwardDrafts()"
-                          class="w-full min-h-[3.5rem] px-3 py-2.5 text-sm leading-relaxed bg-transparent text-slate-700 focus:bg-sky-50/40 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-sky-400 resize-none block"
+                          class="w-full px-3 py-2.5 text-left text-sm leading-relaxed bg-transparent text-slate-700 focus:outline-none resize-none overflow-hidden block"
                         >${escapeHtml(getForwardFieldValue(id, 'note'))}</textarea>
                       </td>
                     </tr>
@@ -114,10 +114,10 @@ function renderForwardPage() {
     </div>
   `;
 
-  // Tự căn chỉnh chiều cao các ô nhập liệu cho vừa với nội dung sẵn có
+  // Tự căn chỉnh chiều cao các ô nhập liệu vừa khít nội dung để căn giữa dọc chuẩn xác
   main.querySelectorAll('textarea[data-bind-forward]').forEach(ta => {
     ta.style.height = 'auto';
-    ta.style.height = `${Math.max(ta.scrollHeight, 56)}px`;
+    ta.style.height = `${ta.scrollHeight}px`;
   });
 }
 
