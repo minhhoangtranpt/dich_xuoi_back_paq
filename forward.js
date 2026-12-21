@@ -531,6 +531,110 @@ async function handleProfileSetupSubmit(e) {
   }
 }
 
+function openProfileEditModal() {
+  if (!state.currentUser) return;
+  const nameEl = document.getElementById('edit-profile-name');
+  const degreeEl = document.getElementById('edit-profile-degree');
+  const specialtyEl = document.getElementById('edit-profile-specialty');
+  const orgEl = document.getElementById('edit-profile-org');
+  const emailEl = document.getElementById('edit-profile-email');
+  const errEl = document.getElementById('edit-profile-error');
+  const btnEl = document.getElementById('edit-profile-submit-btn');
+
+  if (nameEl) nameEl.value = state.currentUser.name || '';
+  if (degreeEl) degreeEl.value = state.currentUser.degree || '';
+  if (specialtyEl) specialtyEl.value = state.currentUser.specialty || '';
+  if (orgEl) orgEl.value = state.currentUser.org || '';
+  if (emailEl) emailEl.value = (fbUser && fbUser.email) || state.currentUser.email || '';
+  if (errEl) errEl.classList.add('hidden');
+  if (btnEl) {
+    btnEl.disabled = false;
+    btnEl.textContent = 'Lưu thông tin';
+  }
+
+  openModal('profile-edit-modal');
+  if (nameEl) setTimeout(() => nameEl.focus(), 50);
+}
+
+async function handleProfileEditSubmit(e) {
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+  if (!state.currentUser || !isCloudReady()) {
+    showToast('Chưa kết nối máy chủ dữ liệu.', 'error');
+    return;
+  }
+
+  const nameEl = document.getElementById('edit-profile-name');
+  const degreeEl = document.getElementById('edit-profile-degree');
+  const specialtyEl = document.getElementById('edit-profile-specialty');
+  const orgEl = document.getElementById('edit-profile-org');
+  const errEl = document.getElementById('edit-profile-error');
+  const btnEl = document.getElementById('edit-profile-submit-btn');
+
+  const fullName = (nameEl ? nameEl.value : '').trim();
+  const degreeVal = (degreeEl ? degreeEl.value : '').trim();
+  const specialtyVal = (specialtyEl ? specialtyEl.value : '').trim();
+  const orgVal = (orgEl ? orgEl.value : '').trim();
+
+  if (!fullName) {
+    if (errEl) {
+      errEl.textContent = 'Vui lòng nhập đầy đủ họ và tên của bạn.';
+      errEl.classList.remove('hidden');
+    }
+    if (nameEl) nameEl.focus();
+    return;
+  }
+
+  if (errEl) errEl.classList.add('hidden');
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Đang lưu...';
+  }
+
+  const accountId = state.currentUser.id || (fbUser && fbUser.uid);
+  const myKey = getMyTranslatorKey();
+  const displayName = formatFullNameWithDegree(fullName, degreeVal);
+  const updatedPatch = {
+    name: fullName,
+    degree: degreeVal,
+    specialty: specialtyVal,
+    org: orgVal,
+    profileCompleted: true
+  };
+
+  try {
+    await setDoc(getAccountDoc(accountId), updatedPatch, { merge: true });
+
+    // Đồng bộ tên hiển thị mới lên bản nháp hiện tại (nếu có)
+    if (myKey) {
+      await setDoc(getForwardDraftDoc(myKey), {
+        translatorId: myKey,
+        translatorName: displayName,
+        translatorEmail: (fbUser && fbUser.email) || state.currentUser.email || ''
+      }, { merge: true });
+    }
+
+    state.currentUser = { ...state.currentUser, ...updatedPatch };
+    state.accounts = sortAccountsList(
+      state.accounts.map(a => (a.id === accountId ? { ...a, ...updatedPatch } : a))
+    );
+
+    updateHeaderUserBar();
+    closeModal('profile-edit-modal');
+    showToast(`Đã cập nhật thông tin: ${displayName}.`, 'success');
+  } catch (err) {
+    console.error('Lỗi cập nhật thông tin cá nhân:', err);
+    if (errEl) {
+      errEl.textContent = 'Không thể lưu thông tin lên hệ thống. Vui lòng thử lại.';
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = 'Lưu thông tin';
+    }
+  }
+}
+
 function startRealtimeListeners() {
   stopRealtimeListeners();
   if (!db || !fbUser) return;
@@ -1495,6 +1599,8 @@ function renderForwardPage() {
 Object.assign(window, {
   handleGoogleLogin,
   handleProfileSetupSubmit,
+  openProfileEditModal,
+  handleProfileEditSubmit,
   handleLogout,
   openModal,
   closeModal,
