@@ -25,7 +25,7 @@
     <h2 class="text-lg font-bold tracking-tight">Đang tải trang Dịch xuôi...</h2>
   </div>
 
-  <!-- Màn hình đăng nhập (tích hợp trực tiếp cho repo Dịch xuôi) -->
+  <!-- Màn hình đăng nhập (Google & Microsoft) -->
   <div id="login-screen" class="no-print hidden min-h-screen flex-1 flex items-center justify-center bg-gradient-to-br from-sky-100 via-blue-50 to-sky-200 p-4 sm:p-6">
     <div class="w-full max-w-md bg-white rounded-3xl shadow-xl overflow-hidden border border-sky-200 p-6 sm:p-8 space-y-6">
       <div class="text-center space-y-2">
@@ -35,14 +35,14 @@
           </svg>
         </div>
         <h1 class="text-xl font-bold text-sky-950">Chuyển ngữ - Back Pain Attitudes Questionnaire</h1>
-        <p class="text-sm font-semibold text-sky-700">Cổng đăng nhập Dịch xuôi</p>
+        <p class="text-sm font-semibold text-sky-700">Dịch xuôi</p>
       </div>
 
       <div id="firebase-config-notice" class="hidden p-3 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-800">
         <strong>Chưa cấu hình hệ thống:</strong> Vui lòng kiểm tra cấu hình kết nối máy chủ trong tệp <code>forward.js</code>.
       </div>
 
-      <div class="space-y-4">
+      <div class="space-y-3">
         <div id="login-error" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700 font-medium"></div>
 
         <button id="google-login-btn" type="button" onclick="handleGoogleLogin()" class="w-full py-3.5 px-4 rounded-xl bg-white hover:bg-sky-50 border-2 border-sky-200 hover:border-sky-400 disabled:opacity-60 text-sky-950 text-base font-bold shadow-sm transition flex items-center justify-center gap-3">
@@ -54,11 +54,21 @@
           </svg>
           <span id="google-login-btn-text">Đăng nhập bằng Google</span>
         </button>
+
+        <button id="microsoft-login-btn" type="button" onclick="handleMicrosoftLogin()" class="w-full py-3.5 px-4 rounded-xl bg-white hover:bg-sky-50 border-2 border-sky-200 hover:border-sky-400 disabled:opacity-60 text-sky-950 text-base font-bold shadow-sm transition flex items-center justify-center gap-3">
+          <svg class="w-5 h-5 shrink-0" viewBox="0 0 21 21" aria-hidden="true">
+            <rect x="1" y="1" width="9" height="9" fill="#F25022"/>
+            <rect x="11" y="1" width="9" height="9" fill="#7FBA00"/>
+            <rect x="1" y="11" width="9" height="9" fill="#00A4EF"/>
+            <rect x="11" y="11" width="9" height="9" fill="#FFB900"/>
+          </svg>
+          <span id="microsoft-login-btn-text">Đăng nhập bằng Microsoft</span>
+        </button>
       </div>
     </div>
   </div>
 
-  <!-- Màn hình nhập thông tin lần đầu (Họ và tên + Email không cho sửa) -->
+  <!-- Màn hình nhập thông tin lần đầu (đồng bộ 5 trường, không gợi ý placeholder) -->
   <div id="profile-setup-screen" class="no-print hidden min-h-screen flex-1 flex items-center justify-center bg-gradient-to-br from-sky-100 via-blue-50 to-sky-200 p-4 sm:p-6">
     <div class="w-full max-w-md bg-white rounded-3xl shadow-xl overflow-hidden border border-sky-200 p-6 sm:p-8 space-y-6">
       <div class="text-center space-y-2">
@@ -133,7 +143,7 @@
           type="submit"
           class="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-600 disabled:opacity-60 text-white text-base font-bold shadow-sm transition"
         >
-          Xác nhận & Bắt đầu dịch
+          Xác nhận &amp; Bắt đầu dịch
         </button>
 
         <button
@@ -141,7 +151,7 @@
           onclick="handleLogout()"
           class="w-full py-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-sm font-semibold transition"
         >
-          Đổi tài khoản Google khác
+          Đổi tài khoản khác
         </button>
       </form>
     </div>
@@ -183,28 +193,28 @@
   <div id="profile-edit-modal" class="no-print fixed inset-0 z-50 hidden items-center justify-center bg-sky-950/40 backdrop-blur-sm p-4">
     <div class="bg-white rounded-2xl shadow-xl max-w-md w-full overflow-hidden border border-sky-200">
       <div class="bg-sky-100 text-sky-950 border-b border-sky-200 px-5 py-4 flex items-center justify-between">
-        <h3 class="font-bold text-base">Chỉnh sửa thông tin người dịch</h3>
+        <h3 class="font-bold text-base">Chỉnh sửa thông tin cá nhân</h3>
         <button type="button" onclick="closeModal('profile-edit-modal')" class="text-sky-700 hover:text-sky-950 p-1 rounded-lg">✕</button>
       </div>
       <form id="profile-edit-form" onsubmit="handleProfileEditSubmit(event)" class="p-5 space-y-3.5">
-        <div id="edit-profile-error" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700 font-medium"></div>
+        <div id="edit-profile-error" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium"></div>
 
         <div>
-          <label for="edit-profile-name" class="block text-xs font-semibold text-slate-700 mb-1">Họ và tên <span class="text-rose-600">*</span></label>
+          <label for="edit-profile-name" class="block text-xs font-semibold text-sky-950 mb-1">Họ và tên <span class="text-rose-600">*</span></label>
           <input
             id="edit-profile-name"
             type="text"
             required
             autocomplete="name"
-            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 outline-none bg-white text-sky-950"
+            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 focus:border-sky-400 outline-none bg-white text-sky-950"
           />
         </div>
 
         <div>
-          <label for="edit-profile-degree" class="block text-xs font-semibold text-slate-700 mb-1">Học hàm / Học vị <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
+          <label for="edit-profile-degree" class="block text-xs font-semibold text-sky-950 mb-1">Học hàm / Học vị <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
           <select
             id="edit-profile-degree"
-            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 outline-none bg-white text-sky-950"
+            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 focus:border-sky-400 outline-none bg-white text-sky-950"
           >
             <option value="">-- Không chọn --</option>
             <option value="Cử nhân (CN)">Cử nhân (CN)</option>
@@ -216,31 +226,31 @@
         </div>
 
         <div>
-          <label for="edit-profile-specialty" class="block text-xs font-semibold text-slate-700 mb-1">Chuyên ngành <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
+          <label for="edit-profile-specialty" class="block text-xs font-semibold text-sky-950 mb-1">Chuyên ngành <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
           <input
             id="edit-profile-specialty"
             type="text"
-            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 outline-none bg-white text-sky-950"
+            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 focus:border-sky-400 outline-none bg-white text-sky-950"
           />
         </div>
 
         <div>
-          <label for="edit-profile-org" class="block text-xs font-semibold text-slate-700 mb-1">Đơn vị công tác <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
+          <label for="edit-profile-org" class="block text-xs font-semibold text-sky-950 mb-1">Đơn vị công tác <span class="font-normal text-slate-500">(không bắt buộc)</span></label>
           <input
             id="edit-profile-org"
             type="text"
-            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 outline-none bg-white text-sky-950"
+            class="w-full px-3 py-2 text-sm rounded-xl border border-sky-200 focus:ring-2 focus:ring-sky-400 focus:border-sky-400 outline-none bg-white text-sky-950"
           />
         </div>
 
         <div>
-          <label for="edit-profile-email" class="block text-xs font-semibold text-slate-700 mb-1">Email đăng nhập</label>
+          <label for="edit-profile-email" class="block text-xs font-semibold text-sky-950 mb-1">Email đăng nhập</label>
           <input
             id="edit-profile-email"
             type="email"
             readonly
             disabled
-            class="w-full px-3 py-2 text-sm font-mono rounded-xl border border-slate-200 bg-slate-100 text-slate-600 cursor-not-allowed select-all"
+            class="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-200 bg-slate-100 text-slate-600 cursor-not-allowed select-all"
           />
         </div>
 
@@ -257,7 +267,7 @@
     <div class="bg-white rounded-2xl shadow-xl max-w-4xl w-full overflow-hidden border border-sky-200 flex flex-col max-h-[90vh]">
       <div class="bg-sky-100 text-sky-950 border-b border-sky-200 px-5 py-4 flex items-center justify-between shrink-0">
         <h3 class="font-bold text-base">Xem toàn bộ Bản gốc Tiếng Anh</h3>
-        <button onclick="closeModal('original-preview-modal')" class="text-sky-700 hover:text-sky-950 p-1 rounded-lg">✕</button>
+        <button type="button" onclick="closeModal('original-preview-modal')" class="text-sky-700 hover:text-sky-950 p-1 rounded-lg">✕</button>
       </div>
       <div id="original-preview-modal-body" class="p-6 overflow-y-auto flex-1 bg-sky-50/40"></div>
     </div>
