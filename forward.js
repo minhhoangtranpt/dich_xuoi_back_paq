@@ -252,223 +252,16 @@ function showProfileSetupScreen(profileDraft) {
     degreeEl.value = (profileDraft && profileDraft.degree) || '';
   }
 
-  const errEl = document.getElementById('setup-error');
-  if (errEl) errEl.classList.add('hidden');
-
-  const btnEl = document.getElementById('setup-submit-btn');
-  if (btnEl) {
-    btnEl.disabled = false;
-    btnEl.textContent = 'Xác nhận & Bắt đầu dịch';
-  }
-}
-
-function showWorkspace() {
-  hideLoadingScreen();
-  const loginEl = document.getElementById('login-screen');
-  if (loginEl) loginEl.classList.add('hidden');
-  const setupEl = document.getElementById('profile-setup-screen');
-  if (setupEl) setupEl.classList.add('hidden');
-  const workEl = document.getElementById('workspace-wrapper');
-  if (workEl) workEl.classList.remove('hidden');
-  updateHeaderUserBar();
-  renderForwardPage();
-}
-
-function updateHeaderUserBar() {
-  const nameEl = document.getElementById('user-display-name');
-  if (!nameEl || !state.currentUser) return;
-  const email = (fbUser && fbUser.email) || state.currentUser.email || '';
-  const displayName = formatFullNameWithDegree(state.currentUser.name, state.currentUser.degree) || email || '—';
-  nameEl.innerHTML = `
-    <div class="text-xs font-bold text-sky-950 leading-tight">${escapeHtml(displayName)}</div>
-    ${email ? `<div class="text-[11px] font-mono text-sky-700 leading-tight">${escapeHtml(email)}</div>` : ''}
-  `;
-}
-
-function stopRealtimeListeners() {
-  activeUnsubscribers.forEach(fn => {
-    try { fn(); } catch (_) {}
-  });
-  activeUnsubscribers = [];
-}
-
-function formatGoogleAuthError(err) {
-  if (!err || !err.code) return 'Đăng nhập bằng Google thất bại. Vui lòng thử lại.';
-  switch (err.code) {
-    case 'auth/popup-closed-by-user':
-    case 'auth/cancelled-popup-request':
-      return 'Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.';
-    case 'auth/operation-not-allowed':
-      return 'Phương thức đăng nhập bằng Google chưa được kích hoạt trên hệ thống.';
-    case 'auth/unauthorized-domain':
-      return 'Tên miền hiện tại chưa được cấp phép đăng nhập.';
-    case 'auth/network-request-failed':
-      return 'Lỗi kết nối mạng. Vui lòng kiểm tra Internet và thử lại.';
-    default:
-      return `Đăng nhập bằng Google thất bại (${err.code}).`;
-  }
-}
-
-async function handleGoogleLogin() {
-  const errBox = document.getElementById('login-error');
-  const btn = document.getElementById('google-login-btn');
-  const btnText = document.getElementById('google-login-btn-text');
-
-  if (!auth) {
-    showLoginScreen('Chưa kết nối được hệ thống xác thực.');
-    return;
+  const specialtyEl = document.getElementById('setup-specialty');
+  if (specialtyEl) {
+    specialtyEl.value = (profileDraft && profileDraft.specialty) || '';
   }
 
-  if (errBox) errBox.classList.add('hidden');
-  if (btn) btn.disabled = true;
-  if (btnText) btnText.textContent = 'Đang kết nối Google...';
-
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-
-  try {
-    await signInWithPopup(auth, provider);
-  } catch (err) {
-    console.error('Google login error:', err);
-    if (err.code === 'auth/popup-blocked') {
-      try {
-        await signInWithRedirect(auth, provider);
-        return;
-      } catch (redirErr) {
-        console.error('Google redirect login error:', redirErr);
-        showLoginScreen(formatGoogleAuthError(redirErr));
-      }
-    } else {
-      showLoginScreen(formatGoogleAuthError(err));
-    }
-  }
-}
-
-function initForwardAuth() {
-  if (!firebaseConfig || !firebaseConfig.apiKey) {
-    isCloudConnected = false;
-    const notice = document.getElementById('firebase-config-notice');
-    if (notice) notice.classList.remove('hidden');
-    showLoginScreen();
-    return;
+  const orgEl = document.getElementById('setup-org');
+  if (orgEl) {
+    orgEl.value = (profileDraft && profileDraft.org) || '';
   }
 
-  try {
-    app = initializeApp(firebaseConfig);
-    auth = getAuth(app);
-    db = getFirestore(app);
-    isCloudConnected = true;
-
-    getRedirectResult(auth).catch((err) => {
-      console.error('Google redirect result error:', err);
-      showLoginScreen(formatGoogleAuthError(err));
-    });
-
-    let resolvedFirstAuth = false;
-    const fallbackTimer = setTimeout(() => {
-      if (!resolvedFirstAuth) showLoginScreen();
-    }, 6000);
-
-    onAuthStateChanged(auth, async (user) => {
-      resolvedFirstAuth = true;
-      clearTimeout(fallbackTimer);
-
-      if (!user || user.isAnonymous) {
-        if (user && user.isAnonymous) {
-          try { await signOut(auth); } catch (_) {}
-        }
-        fbUser = null;
-        state.currentUser = null;
-        stopRealtimeListeners();
-        showLoginScreen();
-        return;
-      }
-
-      fbUser = user;
-      try {
-        await resolveForwardUserProfile(user);
-      } catch (err) {
-        console.error('Lỗi tải hồ sơ người dùng:', err);
-        showLoginScreen('Không thể đọc dữ liệu phân quyền từ hệ thống. Vui lòng kiểm tra kết nối và thử lại.');
-      }
-    });
-  } catch (err) {
-    console.error('Lỗi khởi tạo hệ thống:', err);
-    isCloudConnected = false;
-    showLoginScreen();
-  }
-}
-
-async function resolveForwardUserProfile(user) {
-  const emailLower = (user.email || '').trim().toLowerCase();
-  const isAllowedCoordinator = isAllowedCoordinatorEmail(emailLower);
-  const snap = await getDocs(getAccountsCol());
-  const allAccounts = [];
-  snap.forEach(d => allAccounts.push({ id: d.id, ...d.data() }));
-
-  let matched = allAccounts.find(
-    a => a.id === user.uid || a.authUid === user.uid || (a.email && a.email.trim().toLowerCase() === emailLower)
-  );
-
-  if (!matched) {
-    pendingAllAccounts = allAccounts;
-    showProfileSetupScreen({
-      id: user.uid,
-      authUid: user.uid,
-      email: emailLower,
-      role: isAllowedCoordinator ? 'coordinator' : 'forward',
-      name: user.displayName || '',
-      degree: '',
-      specialty: '',
-      org: '',
-      profileCompleted: false
-    });
-    return;
-  }
-
-  if (!isAllowedCoordinator && (matched.role === 'coordinator' || matched.role === 't12')) {
-    matched.role = 'forward';
-    try {
-      await setDoc(getAccountDoc(matched.id), { role: 'forward' }, { merge: true });
-    } catch (_) {}
-  }
-
-  if (matched.profileCompleted === false || !String(matched.name || '').trim()) {
-    pendingAllAccounts = allAccounts;
-    showProfileSetupScreen({
-      ...matched,
-      role: isAllowedCoordinator ? 'coordinator' : 'forward',
-      authUid: user.uid,
-      email: emailLower
-    });
-    return;
-  }
-
-  if (matched.authUid !== user.uid) {
-    matched.authUid = user.uid;
-    try {
-      await setDoc(getAccountDoc(matched.id), { authUid: user.uid }, { merge: true });
-    } catch (_) {}
-  }
-
-  state.accounts = sortAccountsList(allAccounts);
-  state.currentUser = matched;
-  state.filterGroup = 'ALL';
-  state.searchQuery = '';
-
-  startRealtimeListeners();
-  showWorkspace();
-}
-
-async function handleProfileSetupSubmit(e) {
-  if (e && typeof e.preventDefault === 'function') e.preventDefault();
-  if (!fbUser || !pendingProfileUser) {
-    showLoginScreen('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-    return;
-  }
-
-  const nameEl = document.getElementById('setup-name');
-  const degreeEl = document.getElementById('setup-degree');
   const errEl = document.getElementById('setup-error');
   const btnEl = document.getElementById('setup-submit-btn');
   const fullName = (nameEl ? nameEl.value : '').trim();
@@ -555,21 +348,19 @@ function openProfileEditModal() {
   openModal('profile-edit-modal');
   if (nameEl) setTimeout(() => nameEl.focus(), 50);
 }
-
-async function handleProfileEditSubmit(e) {
+async function handleProfileSetupSubmit(e) {
   if (e && typeof e.preventDefault === 'function') e.preventDefault();
-  if (!state.currentUser || !isCloudReady()) {
-    showToast('Chưa kết nối máy chủ dữ liệu.', 'error');
+  if (!fbUser || !pendingProfileUser) {
+    showLoginScreen('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
     return;
   }
 
-  const nameEl = document.getElementById('edit-profile-name');
-  const degreeEl = document.getElementById('edit-profile-degree');
-  const specialtyEl = document.getElementById('edit-profile-specialty');
-  const orgEl = document.getElementById('edit-profile-org');
-  const errEl = document.getElementById('edit-profile-error');
-  const btnEl = document.getElementById('edit-profile-submit-btn');
-
+  const nameEl = document.getElementById('setup-name');
+  const degreeEl = document.getElementById('setup-degree');
+  const specialtyEl = document.getElementById('setup-specialty');
+  const orgEl = document.getElementById('setup-org');
+  const errEl = document.getElementById('setup-error');
+  const btnEl = document.getElementById('setup-submit-btn');
   const fullName = (nameEl ? nameEl.value : '').trim();
   const degreeVal = (degreeEl ? degreeEl.value : '').trim();
   const specialtyVal = (specialtyEl ? specialtyEl.value : '').trim();
@@ -587,13 +378,15 @@ async function handleProfileEditSubmit(e) {
   if (errEl) errEl.classList.add('hidden');
   if (btnEl) {
     btnEl.disabled = true;
-    btnEl.textContent = 'Đang lưu...';
+    btnEl.textContent = 'Đang lưu thông tin...';
   }
 
-  const accountId = state.currentUser.id || (fbUser && fbUser.uid);
-  const myKey = getMyTranslatorKey();
-  const displayName = formatFullNameWithDegree(fullName, degreeVal);
-  const updatedPatch = {
+  const lockedEmail = (fbUser.email || pendingProfileUser.email || '').trim().toLowerCase();
+  const completedProfile = {
+    ...pendingProfileUser,
+    id: pendingProfileUser.id || fbUser.uid,
+    authUid: fbUser.uid,
+    email: lockedEmail,
     name: fullName,
     degree: degreeVal,
     specialty: specialtyVal,
