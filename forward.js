@@ -1,6 +1,7 @@
 // ============================================================================
-// Logic độc lập cho Trang Dịch xuôi (forward.html)
-// Tích hợp đầy đủ kết nối, xác thực Google, tự động lưu & xuất Excel (không cần common.js)
+// Trang Dịch xuôi độc lập — Chuyển ngữ Back-PAQ-10 (forward.js)
+// Tích hợp đầy đủ lõi xác thực Google, đồng bộ Firestore,
+// tự động lưu dạng bảng Excel và xuất Excel bản đã gửi (không cần common.js)
 // ============================================================================
 
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
@@ -24,7 +25,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
 // ============================================================================
-// 1. CẤU HÌNH KẾT NỐI MÁY CHỦ DỮ LIỆU & DỮ LIỆU GỐC
+// 1. CẤU HÌNH FIREBASE & DANH SÁCH MỤC BACK-PAQ-10
 // ============================================================================
 const MANUAL_FIREBASE_CONFIG = {
   apiKey: "AIzaSyDTcb9gUB0bNRe9EKXhk0pTdc_gLlJe4l8",
@@ -46,10 +47,6 @@ const ALLOWED_COORDINATOR_EMAILS = [
   'hoangtran1483@gmail.com',
   'nghiencuukhoahoc.ltv@gmail.com'
 ];
-
-function isAllowedCoordinatorEmail(email) {
-  return ALLOWED_COORDINATOR_EMAILS.includes(String(email || '').trim().toLowerCase());
-}
 
 const DEFAULT_SOURCE_ITEMS = [
   { id: 'TITLE', group: 'A', groupLabel: 'Tiêu đề & Hướng dẫn', source: 'Back pain attitudes questionnaire - 10 item' },
@@ -79,7 +76,7 @@ const DEFAULT_SOURCE_ITEMS = [
 ];
 
 // ============================================================================
-// 2. BIẾN KẾT NỐI, THAM CHIẾU DỮ LIỆU & TRẠNG THÁI
+// 2. BIẾN KẾT NỐI FIRESTORE & TRẠNG THÁI ỨNG DỤNG
 // ============================================================================
 let app = null;
 let auth = null;
@@ -88,10 +85,33 @@ let fbUser = null;
 let isCloudConnected = false;
 let activeUnsubscribers = [];
 let pendingProfileUser = null;
-let pendingAllAccounts = [];
 let autoSaveTimer = null;
 let isAutoSaving = false;
 let hasQueuedAutoSave = false;
+let sheetJsPromise = null;
+
+function createEmptyItemsMap() {
+  const map = {};
+  DEFAULT_SOURCE_ITEMS.forEach((item, idx) => {
+    map[item.id] = {
+      id: item.id,
+      order: idx,
+      group: item.group,
+      groupLabel: item.groupLabel,
+      source: item.source
+    };
+  });
+  return map;
+}
+
+const state = {
+  currentUser: null,
+  filterGroup: 'ALL',
+  items: createEmptyItemsMap(),
+  myDraftItems: {},
+  mySubmissions: [],
+  itemDrafts: {}
+};
 
 function isCloudReady() {
   return Boolean(isCloudConnected && db && fbUser);
@@ -116,30 +136,22 @@ function getSubmissionHistoryDoc(versionId) {
   return doc(db, 'artifacts', appId, 'public', 'data', 'beaton_submission_history', versionId);
 }
 
-function createEmptyItemsMap() {
-  const map = {};
-  DEFAULT_SOURCE_ITEMS.forEach((item, idx) => {
-    map[item.id] = {
-      id: item.id,
-      order: idx,
-      group: item.group,
-      groupLabel: item.groupLabel,
-      source: item.source
-    };
-  });
-  return map;
+// ============================================================================
+// 3. TIỆN ÍCH CHUNG
+// ============================================================================
+function isAllowedCoordinatorEmail(email) {
+  return ALLOWED_COORDINATOR_EMAILS.includes(String(email || '').trim().toLowerCase());
 }
 
-const state = {
-  currentUser: null,
-  filterGroup: 'ALL',
-  searchQuery: '',
-  accounts: [],
-  items: createEmptyItemsMap(),
-  forwardDraftsByUser: {},
-  forwardSubmissions: [],
-  itemDrafts: {}
-};
+function getUserEmail(user) {
+  if (!user) return '';
+  if (user.email) return String(user.email).trim().toLowerCase();
+  if (Array.isArray(user.providerData)) {
+    const withEmail = user.providerData.find(p => p && p.email);
+    if (withEmail) return String(withEmail.email).trim().toLowerCase();
+  }
+  return '';
+}
 
 function getMyTranslatorKey() {
   if (state.currentUser && state.currentUser.id) return state.currentUser.id;
@@ -147,13 +159,22 @@ function getMyTranslatorKey() {
   return '';
 }
 
-function sortAccountsList(list) {
-  return [...list].sort((a, b) => {
-    const ra = isAllowedCoordinatorEmail(a.email) ? 0 : 1;
-    const rb = isAllowedCoordinatorEmail(b.email) ? 0 : 1;
-    if (ra !== rb) return ra - rb;
-    return String(a.name || a.email || '').localeCompare(String(b.name || b.email || ''), 'vi');
-  });
+function getOrderedItemIds() {
+  return Object.values(state.items)
+    .filter(i => i.id !== 'ATTRIBUTION')
+    .sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999))
+    .map(i => i.id);
+}
+
+function stripLeadingNumber(text) {
+  return String(text || '').replace(/^\s*\d+\.\s*/, '');
+}
+
+function toSentenceCase(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  return lower.replace(/\p{L}/u, (ch) => ch.toUpperCase());
 }
 
 function getDegreeAbbreviation(degree) {
@@ -170,31 +191,71 @@ function formatFullNameWithDegree(name, degree = '') {
   if (!cleanName) return '';
   const abbr = getDegreeAbbreviation(degree);
   if (!abbr) return cleanName;
-  if (cleanName.toLowerCase().startsWith(abbr.toLowerCase())) {
-    return cleanName;
-  }
+  if (cleanName.toLowerCase().startsWith(abbr.toLowerCase())) return cleanName;
   return `${abbr} ${cleanName}`;
 }
 
-function getSubmissionDisplayName(sub) {
-  if (!sub) return 'Người dịch xuôi';
-  const baseName = String(sub.submittedBy || '').trim();
-  let degree = sub.submittedByDegree || '';
-  if (!degree) {
-    const emailLower = String(sub.submittedByEmail || '').trim().toLowerCase();
-    const matchedAcc = state.accounts.find(a =>
-      (sub.translatorKey && a.id === sub.translatorKey) ||
-      (emailLower && String(a.email || '').trim().toLowerCase() === emailLower)
-    );
-    if (matchedAcc && matchedAcc.degree) {
-      degree = matchedAcc.degree;
-    }
+function getTimestampMs(val) {
+  if (!val) return 0;
+  try {
+    if (typeof val.toDate === 'function') return val.toDate().getTime();
+    if (typeof val === 'object' && typeof val.seconds === 'number') return val.seconds * 1000;
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  } catch (_) {
+    return 0;
   }
-  return formatFullNameWithDegree(baseName, degree) || sub.submittedByEmail || 'Người dịch xuôi';
+}
+
+function formatSavedTime(val) {
+  const ms = getTimestampMs(val);
+  if (!ms) return '';
+  try {
+    return new Date(ms).toLocaleString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric'
+    });
+  } catch (_) {
+    return '';
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function escapeAttr(str) {
+  return String(str || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+}
+
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toast-container');
+  if (!container) return;
+  const colors = {
+    success: 'bg-emerald-600 text-white',
+    error: 'bg-rose-600 text-white',
+    info: 'bg-sky-700 text-white'
+  };
+  const toast = document.createElement('div');
+  toast.className = `pointer-events-auto px-4 py-2.5 rounded-xl shadow-lg text-sm font-medium transition-all duration-300 max-w-md ${colors[type] || colors.info}`;
+  toast.textContent = message;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    setTimeout(() => toast.remove(), 300);
+  }, 4800);
 }
 
 // ============================================================================
-// 3. XÁC THỰC GOOGLE, THIẾT LẬP HỒ SƠ LẦN ĐẦU & ĐỒNG BỘ THỜI GIAN THỰC
+// 4. QUẢN LÝ MÀN HÌNH, ĐĂNG NHẬP GOOGLE & THIẾT LẬP HỒ SƠ
 // ============================================================================
 function hideLoadingScreen() {
   const loader = document.getElementById('loading-screen');
@@ -234,23 +295,22 @@ function showProfileSetupScreen(profileDraft) {
   if (loginEl) loginEl.classList.add('hidden');
   const workEl = document.getElementById('workspace-wrapper');
   if (workEl) workEl.classList.add('hidden');
-
   const setupEl = document.getElementById('profile-setup-screen');
   if (setupEl) setupEl.classList.remove('hidden');
-
-  const emailEl = document.getElementById('setup-email');
-  if (emailEl) emailEl.value = (profileDraft && profileDraft.email) || '';
 
   const nameEl = document.getElementById('setup-name');
   if (nameEl) {
     nameEl.value = (profileDraft && profileDraft.name) || '';
     setTimeout(() => nameEl.focus(), 50);
   }
-
   const degreeEl = document.getElementById('setup-degree');
-  if (degreeEl) {
-    degreeEl.value = (profileDraft && profileDraft.degree) || '';
-  }
+  if (degreeEl) degreeEl.value = (profileDraft && profileDraft.degree) || '';
+  const specEl = document.getElementById('setup-specialty');
+  if (specEl) specEl.value = (profileDraft && profileDraft.specialty) || '';
+  const orgEl = document.getElementById('setup-org');
+  if (orgEl) orgEl.value = (profileDraft && profileDraft.org) || '';
+  const emailEl = document.getElementById('setup-email');
+  if (emailEl) emailEl.value = (profileDraft && profileDraft.email) || '';
 
   const errEl = document.getElementById('setup-error');
   if (errEl) errEl.classList.add('hidden');
@@ -277,7 +337,7 @@ function showWorkspace() {
 function updateHeaderUserBar() {
   const nameEl = document.getElementById('user-display-name');
   if (!nameEl || !state.currentUser) return;
-  const email = (fbUser && fbUser.email) || state.currentUser.email || '';
+  const email = getUserEmail(fbUser) || state.currentUser.email || '';
   const displayName = formatFullNameWithDegree(state.currentUser.name, state.currentUser.degree) || email || '—';
   nameEl.innerHTML = `
     <div class="text-xs font-bold text-sky-950 leading-tight">${escapeHtml(displayName)}</div>
@@ -388,19 +448,19 @@ function initForwardAuth() {
       try {
         await resolveForwardUserProfile(user);
       } catch (err) {
-        console.error('Lỗi tải hồ sơ người dùng:', err);
-        showLoginScreen('Không thể đọc dữ liệu phân quyền từ hệ thống. Vui lòng kiểm tra kết nối và thử lại.');
+        console.error('Lỗi tải hồ sơ người dịch:', err);
+        showLoginScreen('Không thể đọc dữ liệu tài khoản từ hệ thống. Vui lòng kiểm tra kết nối và thử lại.');
       }
     });
   } catch (err) {
-    console.error('Lỗi khởi tạo hệ thống:', err);
+    console.error('Lỗi khởi tạo Firebase:', err);
     isCloudConnected = false;
     showLoginScreen();
   }
 }
 
 async function resolveForwardUserProfile(user) {
-  const emailLower = (user.email || '').trim().toLowerCase();
+  const emailLower = getUserEmail(user);
   const isAllowedCoordinator = isAllowedCoordinatorEmail(emailLower);
   const snap = await getDocs(getAccountsCol());
   const allAccounts = [];
@@ -410,8 +470,8 @@ async function resolveForwardUserProfile(user) {
     a => a.id === user.uid || a.authUid === user.uid || (a.email && a.email.trim().toLowerCase() === emailLower)
   );
 
+  // Chưa có hồ sơ -> mở biểu mẫu nhập thông tin lần đầu
   if (!matched) {
-    pendingAllAccounts = allAccounts;
     showProfileSetupScreen({
       id: user.uid,
       authUid: user.uid,
@@ -426,6 +486,7 @@ async function resolveForwardUserProfile(user) {
     return;
   }
 
+  // Bảo vệ khóa phân quyền: tài khoản ngoài 2 email điều phối luôn giữ vai trò forward
   if (!isAllowedCoordinator && (matched.role === 'coordinator' || matched.role === 't12')) {
     matched.role = 'forward';
     try {
@@ -433,8 +494,8 @@ async function resolveForwardUserProfile(user) {
     } catch (_) {}
   }
 
+  // Nếu chưa hoàn tất hồ sơ lần đầu -> yêu cầu nhập họ tên
   if (matched.profileCompleted === false || !String(matched.name || '').trim()) {
-    pendingAllAccounts = allAccounts;
     showProfileSetupScreen({
       ...matched,
       role: isAllowedCoordinator ? 'coordinator' : 'forward',
@@ -451,11 +512,8 @@ async function resolveForwardUserProfile(user) {
     } catch (_) {}
   }
 
-  state.accounts = sortAccountsList(allAccounts);
   state.currentUser = matched;
   state.filterGroup = 'ALL';
-  state.searchQuery = '';
-
   startRealtimeListeners();
   showWorkspace();
 }
@@ -469,10 +527,15 @@ async function handleProfileSetupSubmit(e) {
 
   const nameEl = document.getElementById('setup-name');
   const degreeEl = document.getElementById('setup-degree');
+  const specEl = document.getElementById('setup-specialty');
+  const orgEl = document.getElementById('setup-org');
   const errEl = document.getElementById('setup-error');
   const btnEl = document.getElementById('setup-submit-btn');
+
   const fullName = (nameEl ? nameEl.value : '').trim();
   const degreeVal = (degreeEl ? degreeEl.value : '').trim();
+  const specialtyVal = (specEl ? specEl.value : '').trim();
+  const orgVal = (orgEl ? orgEl.value : '').trim();
 
   if (!fullName) {
     if (errEl) {
@@ -489,14 +552,17 @@ async function handleProfileSetupSubmit(e) {
     btnEl.textContent = 'Đang lưu thông tin...';
   }
 
-  const lockedEmail = (fbUser.email || pendingProfileUser.email || '').trim().toLowerCase();
+  const lockedEmail = getUserEmail(fbUser) || (pendingProfileUser.email || '').trim().toLowerCase();
   const completedProfile = {
     ...pendingProfileUser,
     id: pendingProfileUser.id || fbUser.uid,
     authUid: fbUser.uid,
     email: lockedEmail,
+    role: isAllowedCoordinatorEmail(lockedEmail) ? 'coordinator' : 'forward',
     name: fullName,
     degree: degreeVal,
+    specialty: specialtyVal,
+    org: orgVal,
     profileCompleted: true
   };
 
@@ -504,17 +570,9 @@ async function handleProfileSetupSubmit(e) {
     if (db) {
       await setDoc(getAccountDoc(completedProfile.id), completedProfile, { merge: true });
     }
-    const mergedAccounts = [
-      ...pendingAllAccounts.filter(a => a.id !== completedProfile.id),
-      completedProfile
-    ];
-    state.accounts = sortAccountsList(mergedAccounts);
     state.currentUser = completedProfile;
     state.filterGroup = 'ALL';
-    state.searchQuery = '';
     pendingProfileUser = null;
-    pendingAllAccounts = [];
-
     startRealtimeListeners();
     showWorkspace();
     showToast(`Chào mừng ${formatFullNameWithDegree(fullName, degreeVal)}!`, 'success');
@@ -531,11 +589,14 @@ async function handleProfileSetupSubmit(e) {
   }
 }
 
+// ============================================================================
+// 4B. CHỈNH SỬA THÔNG TIN CÁ NHÂN NGƯỜI DỊCH
+// ============================================================================
 function openProfileEditModal() {
   if (!state.currentUser) return;
   const nameEl = document.getElementById('edit-profile-name');
   const degreeEl = document.getElementById('edit-profile-degree');
-  const specialtyEl = document.getElementById('edit-profile-specialty');
+  const specEl = document.getElementById('edit-profile-specialty');
   const orgEl = document.getElementById('edit-profile-org');
   const emailEl = document.getElementById('edit-profile-email');
   const errEl = document.getElementById('edit-profile-error');
@@ -543,15 +604,14 @@ function openProfileEditModal() {
 
   if (nameEl) nameEl.value = state.currentUser.name || '';
   if (degreeEl) degreeEl.value = state.currentUser.degree || '';
-  if (specialtyEl) specialtyEl.value = state.currentUser.specialty || '';
+  if (specEl) specEl.value = state.currentUser.specialty || '';
   if (orgEl) orgEl.value = state.currentUser.org || '';
-  if (emailEl) emailEl.value = (fbUser && fbUser.email) || state.currentUser.email || '';
+  if (emailEl) emailEl.value = getUserEmail(fbUser) || state.currentUser.email || '';
   if (errEl) errEl.classList.add('hidden');
   if (btnEl) {
     btnEl.disabled = false;
     btnEl.textContent = 'Lưu thông tin';
   }
-
   openModal('profile-edit-modal');
   if (nameEl) setTimeout(() => nameEl.focus(), 50);
 }
@@ -565,14 +625,14 @@ async function handleProfileEditSubmit(e) {
 
   const nameEl = document.getElementById('edit-profile-name');
   const degreeEl = document.getElementById('edit-profile-degree');
-  const specialtyEl = document.getElementById('edit-profile-specialty');
+  const specEl = document.getElementById('edit-profile-specialty');
   const orgEl = document.getElementById('edit-profile-org');
   const errEl = document.getElementById('edit-profile-error');
   const btnEl = document.getElementById('edit-profile-submit-btn');
 
   const fullName = (nameEl ? nameEl.value : '').trim();
   const degreeVal = (degreeEl ? degreeEl.value : '').trim();
-  const specialtyVal = (specialtyEl ? specialtyEl.value : '').trim();
+  const specialtyVal = (specEl ? specEl.value : '').trim();
   const orgVal = (orgEl ? orgEl.value : '').trim();
 
   if (!fullName) {
@@ -590,44 +650,42 @@ async function handleProfileEditSubmit(e) {
     btnEl.textContent = 'Đang lưu...';
   }
 
-  const accountId = state.currentUser.id || (fbUser && fbUser.uid);
-  const myKey = getMyTranslatorKey();
-  const displayName = formatFullNameWithDegree(fullName, degreeVal);
-  const updatedPatch = {
+  const accountId = state.currentUser.id || fbUser.uid;
+  const lockedEmail = getUserEmail(fbUser) || (state.currentUser.email || '').trim().toLowerCase();
+  const patch = {
     name: fullName,
     degree: degreeVal,
     specialty: specialtyVal,
     org: orgVal,
+    email: lockedEmail,
+    authUid: fbUser.uid,
     profileCompleted: true
   };
 
   try {
-    await setDoc(getAccountDoc(accountId), updatedPatch, { merge: true });
+    await setDoc(getAccountDoc(accountId), patch, { merge: true });
+    state.currentUser = { ...state.currentUser, ...patch };
 
-    // Đồng bộ tên hiển thị mới lên bản nháp hiện tại (nếu có)
-    if (myKey) {
+    // Đồng bộ tên hiển thị sang bản nháp dịch xuôi để Điều phối viên thấy ngay
+    const myKey = getMyTranslatorKey();
+    const displayName = formatFullNameWithDegree(fullName, degreeVal) || lockedEmail;
+    try {
       await setDoc(getForwardDraftDoc(myKey), {
         translatorId: myKey,
         translatorName: displayName,
-        translatorEmail: (fbUser && fbUser.email) || state.currentUser.email || ''
+        translatorEmail: lockedEmail
       }, { merge: true });
-    }
-
-    state.currentUser = { ...state.currentUser, ...updatedPatch };
-    state.accounts = sortAccountsList(
-      state.accounts.map(a => (a.id === accountId ? { ...a, ...updatedPatch } : a))
-    );
+    } catch (_) {}
 
     updateHeaderUserBar();
     closeModal('profile-edit-modal');
-    showToast(`Đã cập nhật thông tin: ${displayName}.`, 'success');
+    showToast('Đã cập nhật thông tin cá nhân thành công.', 'success');
   } catch (err) {
     console.error('Lỗi cập nhật thông tin cá nhân:', err);
     if (errEl) {
-      errEl.textContent = 'Không thể lưu thông tin lên hệ thống. Vui lòng thử lại.';
+      errEl.textContent = 'Không thể lưu thông tin. Vui lòng thử lại.';
       errEl.classList.remove('hidden');
     }
-  } finally {
     if (btnEl) {
       btnEl.disabled = false;
       btnEl.textContent = 'Lưu thông tin';
@@ -635,32 +693,46 @@ async function handleProfileEditSubmit(e) {
   }
 }
 
+async function handleLogout() {
+  clearTimeout(autoSaveTimer);
+  stopRealtimeListeners();
+  pendingProfileUser = null;
+  state.currentUser = null;
+  state.myDraftItems = {};
+  state.mySubmissions = [];
+  state.itemDrafts = {};
+  try {
+    if (auth) await signOut(auth);
+  } catch (err) {
+    console.error('Sign out error:', err);
+  }
+  showLoginScreen();
+  showToast('Đã đăng xuất khỏi tài khoản.', 'info');
+}
+
+// ============================================================================
+// 5. ĐỒNG BỘ THỜI GIAN THỰC FIRESTORE (CHỈ DỮ LIỆU CỦA CHÍNH NGƯỜI DỊCH)
+// ============================================================================
 function startRealtimeListeners() {
   stopRealtimeListeners();
   if (!db || !fbUser) return;
 
   const myKey = getMyTranslatorKey();
-  const myEmail = ((fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '').trim().toLowerCase();
+  const myEmail = getUserEmail(fbUser) || ((state.currentUser && state.currentUser.email) || '').trim().toLowerCase();
 
   // 1. Lắng nghe hồ sơ tài khoản để đồng bộ tên/học vị
-  const unsubAccounts = onSnapshot(
-    getAccountsCol(),
+  const unsubMe = onSnapshot(
+    getAccountDoc(myKey),
     (snap) => {
-      const list = [];
-      snap.forEach(d => list.push({ id: d.id, ...d.data() }));
-      state.accounts = sortAccountsList(list);
-      if (state.currentUser) {
-        const updatedMe = state.accounts.find(
-          a => a.id === state.currentUser.id || a.email === state.currentUser.email
-        );
-        if (updatedMe) state.currentUser = updatedMe;
+      if (snap.exists()) {
+        state.currentUser = { id: snap.id, ...snap.data() };
         updateHeaderUserBar();
       }
     },
-    (err) => console.error('Accounts snapshot error:', err)
+    (err) => console.error('Account snapshot error:', err)
   );
 
-  // 2. Lắng nghe danh sách mục gốc Tiếng Anh
+  // 2. Lắng nghe danh sách mục gốc
   const unsubItems = onSnapshot(
     getItemsCol(),
     (snap) => {
@@ -685,20 +757,18 @@ function startRealtimeListeners() {
     (err) => console.error('Items snapshot error:', err)
   );
 
-  // 3. Làm mù: chỉ lắng nghe đúng bản nháp dịch xuôi của chính tài khoản này
-  const unsubMyDraft = onSnapshot(
+  // 3. Lắng nghe bản nháp của chính người dịch (làm mù tuyệt đối)
+  const unsubDraft = onSnapshot(
     getForwardDraftDoc(myKey),
     (snap) => {
-      state.forwardDraftsByUser[myKey] = snap.exists()
-        ? { id: snap.id, ...snap.data() }
-        : { id: myKey, items: {} };
+      state.myDraftItems = (snap.exists() && snap.data().items) ? { ...snap.data().items } : {};
       if (state.currentUser) smartRefreshUI();
     },
     (err) => console.error('My forward draft snapshot error:', err)
   );
 
-  // 4. Làm mù: chỉ tải các bản đã gửi của chính tài khoản này (mới nhất trước)
-  const unsubSubmissionHistory = onSnapshot(
+  // 4. Lắng nghe lịch sử bản dịch đã gửi của chính người dịch
+  const unsubHistory = onSnapshot(
     getSubmissionHistoryCol(),
     (snap) => {
       const list = [];
@@ -710,15 +780,15 @@ function startRealtimeListeners() {
 
         const recEmail = String(rec.submittedByEmail || '').trim().toLowerCase();
         const isMine =
-          (rec.translatorKey && (rec.translatorKey === myKey || (fbUser && rec.translatorKey === fbUser.uid))) ||
-          (rec.submittedByUid && fbUser && rec.submittedByUid === fbUser.uid) ||
-          (recEmail && recEmail === myEmail);
-        if (!isMine) return;
+          (rec.translatorKey && (rec.translatorKey === myKey || rec.translatorKey === fbUser.uid)) ||
+          (rec.submittedByUid && rec.submittedByUid === fbUser.uid) ||
+          (recEmail && myEmail && recEmail === myEmail);
 
-        list.push(rec);
+        if (isMine) list.push(rec);
       });
       list.sort((a, b) => getTimestampMs(b.serverTimestamp || b.submittedAt) - getTimestampMs(a.serverTimestamp || a.submittedAt));
-      state.forwardSubmissions = list;
+      state.mySubmissions = list;
+
       if (state.currentUser) {
         smartRefreshUI();
         const modal = document.getElementById('submitted-preview-modal');
@@ -727,13 +797,10 @@ function startRealtimeListeners() {
         }
       }
     },
-    (err) => {
-      console.error('Submission history snapshot error:', err);
-      showToast('Không thể tải lịch sử bản dịch đã gửi từ hệ thống.', 'error');
-    }
+    (err) => console.error('Submission history snapshot error:', err)
   );
 
-  activeUnsubscribers = [unsubAccounts, unsubItems, unsubMyDraft, unsubSubmissionHistory];
+  activeUnsubscribers = [unsubMe, unsubItems, unsubDraft, unsubHistory];
 }
 
 function smartRefreshUI() {
@@ -743,111 +810,32 @@ function smartRefreshUI() {
     renderForwardPage();
     return;
   }
-  const myKey = getMyTranslatorKey();
   document.querySelectorAll('[data-bind-forward]').forEach(el => {
     if (el === activeEl) return;
     const [itemId, prop] = el.getAttribute('data-bind-forward').split(':');
     if (!(state.itemDrafts[itemId] && prop in state.itemDrafts[itemId])) {
-      const savedVal = getSavedForwardEntry(myKey, itemId)[prop] || '';
+      const savedVal = getSavedForwardEntry(itemId)[prop] || '';
       if (el.value !== savedVal) {
         el.value = savedVal;
         autoResizeTextarea(el);
       }
     }
   });
-}
-
-async function handleLogout() {
-  stopRealtimeListeners();
-  pendingProfileUser = null;
-  pendingAllAccounts = [];
-  state.currentUser = null;
-  state.itemDrafts = {};
-  try {
-    if (auth) await signOut(auth);
-  } catch (err) {
-    console.error('Sign out error:', err);
-  }
-  showLoginScreen();
-  showToast('Đã đăng xuất khỏi tài khoản.', 'info');
+  updateForwardLiveProgressUI();
 }
 
 // ============================================================================
-// 4. TIỆN ÍCH DỮ LIỆU, TỰ ĐỘNG LƯU & GỬI BẢN DỊCH
+// 6. TỰ ĐỘNG LƯU BẢN NHÁP & GỬI BẢN DỊCH XUÔI
 // ============================================================================
-function getOrderedItemIds() {
-  return Object.values(state.items)
-    .filter(i => i.id !== 'ATTRIBUTION')
-    .sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999))
-    .map(i => i.id);
-}
-
-function getItemOrdinal(itemId) {
-  const idx = getOrderedItemIds().indexOf(itemId);
-  return idx >= 0 ? idx + 1 : 0;
-}
-
-function stripLeadingNumber(text) {
-  return String(text || '').replace(/^\s*\d+\.\s*/, '');
-}
-
-function toSentenceCase(text) {
-  const clean = String(text || '').trim();
-  if (!clean) return '';
-  const lower = clean.toLowerCase();
-  return lower.replace(/\p{L}/u, (ch) => ch.toUpperCase());
-}
-
-function getTimestampMs(val) {
-  if (!val) return 0;
-  try {
-    if (typeof val.toDate === 'function') return val.toDate().getTime();
-    if (typeof val === 'object' && typeof val.seconds === 'number') return val.seconds * 1000;
-    const d = new Date(val);
-    return isNaN(d.getTime()) ? 0 : d.getTime();
-  } catch (_) {
-    return 0;
-  }
-}
-
-function formatSavedTime(val) {
-  const ms = getTimestampMs(val);
-  if (!ms) return '';
-  try {
-    return new Date(ms).toLocaleString('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric'
-    });
-  } catch (_) {
-    return '';
-  }
-}
-
-function getSavedForwardEntry(translatorKey, itemId) {
-  const docData = state.forwardDraftsByUser[translatorKey];
-  if (docData && docData.items && docData.items[itemId]) {
-    return docData.items[itemId];
-  }
-  return { text: '', note: '', updatedAt: '' };
+function getSavedForwardEntry(itemId) {
+  return state.myDraftItems[itemId] || { text: '', note: '', updatedAt: '' };
 }
 
 function getForwardFieldValue(itemId, prop) {
   if (state.itemDrafts[itemId] && prop in state.itemDrafts[itemId]) {
     return state.itemDrafts[itemId][prop];
   }
-  const myKey = getMyTranslatorKey();
-  return getSavedForwardEntry(myKey, itemId)[prop] || '';
-}
-
-function calcForwardProgress(translatorKey = getMyTranslatorKey()) {
-  const ids = getOrderedItemIds();
-  const total = ids.length;
-  const completed = ids.filter(id => (getSavedForwardEntry(translatorKey, id).text || '').trim().length > 0).length;
-  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
-  return { total, completed, percent };
+  return getSavedForwardEntry(itemId)[prop] || '';
 }
 
 function hasItemDraft(id) {
@@ -881,9 +869,7 @@ function updateForwardLiveProgressUI() {
   const isAllDone = total > 0 && completed >= total;
 
   const badge = document.getElementById('forward-progress-badge');
-  if (badge) {
-    badge.textContent = `${completed}/${total} (${percent}%)`;
-  }
+  if (badge) badge.textContent = `${completed}/${total} (${percent}%)`;
 
   const submitBtn = document.getElementById('btn-submit-forward');
   if (submitBtn) {
@@ -906,8 +892,7 @@ function updateForwardLiveProgressUI() {
 
 function updateForwardField(id, prop, value) {
   if (!state.items[id]) return;
-  const myKey = getMyTranslatorKey();
-  const savedVal = getSavedForwardEntry(myKey, id)[prop] || '';
+  const savedVal = getSavedForwardEntry(id)[prop] || '';
 
   if (!state.itemDrafts[id]) state.itemDrafts[id] = {};
   if (savedVal === value) {
@@ -956,7 +941,7 @@ async function flushAutoSaveForwardDrafts() {
   const snapshotToClear = {};
 
   dirtyIds.forEach(id => {
-    const prevEntry = getSavedForwardEntry(myKey, id);
+    const prevEntry = getSavedForwardEntry(id);
     const draft = state.itemDrafts[id] || {};
     itemsPatch[id] = {
       text: 'text' in draft ? draft.text : (prevEntry.text || ''),
@@ -969,16 +954,14 @@ async function flushAutoSaveForwardDrafts() {
   const payload = {
     translatorId: myKey,
     translatorName: formatFullNameWithDegree(state.currentUser && state.currentUser.name, state.currentUser && state.currentUser.degree) || (state.currentUser && state.currentUser.email) || '',
-    translatorEmail: (fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '',
+    translatorEmail: getUserEmail(fbUser) || (state.currentUser && state.currentUser.email) || '',
     updatedAt: nowIso,
     items: itemsPatch
   };
 
   try {
     await setDoc(getForwardDraftDoc(myKey), payload, { merge: true });
-    if (!state.forwardDraftsByUser[myKey]) state.forwardDraftsByUser[myKey] = { id: myKey, items: {} };
-    if (!state.forwardDraftsByUser[myKey].items) state.forwardDraftsByUser[myKey].items = {};
-    Object.assign(state.forwardDraftsByUser[myKey].items, itemsPatch);
+    Object.assign(state.myDraftItems, itemsPatch);
 
     Object.entries(snapshotToClear).forEach(([id, sentDraft]) => {
       if (!state.itemDrafts[id]) return;
@@ -1016,6 +999,14 @@ function autoResizeTextarea(el) {
   el.style.height = `${el.scrollHeight}px`;
 }
 
+function focusCellTextarea(tdEl) {
+  if (!tdEl) return;
+  const ta = tdEl.querySelector('textarea');
+  if (ta && document.activeElement !== ta) {
+    ta.focus();
+  }
+}
+
 function confirmSubmitForwardTranslation() {
   if (!isCloudReady()) {
     showToast('Chưa kết nối máy chủ dữ liệu.', 'error');
@@ -1045,6 +1036,7 @@ function confirmSubmitForwardTranslation() {
     `Sau khi hoàn tất, bạn sẽ nhận được một bản sao của bản dịch qua địa chỉ email đã cung cấp, kèm theo đường liên kết xác nhận. Kính mong bạn kiểm tra nội dung và nhấn vào đường liên kết nếu đây đúng là bản dịch do bạn trực tiếp thực hiện.\n\nViệc xác nhận nhằm lưu lại minh chứng cho sự tham gia của bạn trong quá trình dịch thuật. Nếu nội dung đã chính xác về mặt thông tin người thực hiện, bạn chỉ cần nhấn vào đường liên kết, không cần thực hiện thêm bất kỳ thao tác nào. Trường hợp có sai sót hoặc đề xuất chỉnh sửa, bạn có thể phản hồi trực tiếp qua email.\n\nXin trân trọng cảm ơn sự hợp tác của bạn!`,
     async () => {
       try {
+        clearTimeout(autoSaveTimer);
         const myKey = getMyTranslatorKey();
         const nowIso = new Date().toISOString();
         const snapshot = {};
@@ -1065,14 +1057,11 @@ function confirmSubmitForwardTranslation() {
           await setDoc(getForwardDraftDoc(myKey), {
             translatorId: myKey,
             translatorName: formatFullNameWithDegree(state.currentUser && state.currentUser.name, state.currentUser && state.currentUser.degree) || (state.currentUser && state.currentUser.email) || '',
-            translatorEmail: (fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '',
+            translatorEmail: getUserEmail(fbUser) || (state.currentUser && state.currentUser.email) || '',
             updatedAt: nowIso,
             items: draftItemsPatch
           }, { merge: true });
-
-          if (!state.forwardDraftsByUser[myKey]) state.forwardDraftsByUser[myKey] = { id: myKey, items: {} };
-          if (!state.forwardDraftsByUser[myKey].items) state.forwardDraftsByUser[myKey].items = {};
-          Object.assign(state.forwardDraftsByUser[myKey].items, draftItemsPatch);
+          Object.assign(state.myDraftItems, draftItemsPatch);
         }
 
         const versionId = `forward_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1089,7 +1078,7 @@ function confirmSubmitForwardTranslation() {
           submittedAt: nowIso,
           submittedBy: fullDisplayName,
           submittedByDegree: (state.currentUser && state.currentUser.degree) || '',
-          submittedByEmail: (fbUser && fbUser.email) || (state.currentUser && state.currentUser.email) || '',
+          submittedByEmail: getUserEmail(fbUser) || (state.currentUser && state.currentUser.email) || '',
           submittedByUid: (fbUser && fbUser.uid) || '',
           completedCount,
           totalCount,
@@ -1101,9 +1090,9 @@ function confirmSubmitForwardTranslation() {
           serverTimestamp: serverTimestamp()
         });
 
-        state.forwardSubmissions = [
+        state.mySubmissions = [
           baseRecord,
-          ...state.forwardSubmissions.filter(x => x.id !== versionId)
+          ...state.mySubmissions.filter(x => x.id !== versionId)
         ];
 
         renderForwardPage();
@@ -1117,155 +1106,159 @@ function confirmSubmitForwardTranslation() {
 }
 
 // ============================================================================
-// 5. TẢI FILE EXCEL BẢN DỊCH HOÀN CHỈNH ĐÃ GỬI (.XLSX — DỰ PHÒNG .CSV)
+// 7. RENDER GIAO DIỆN BẢNG EXCEL DỊCH XUÔI
 // ============================================================================
-let sheetJsPromise = null;
-
-function loadSheetJS() {
-  if (window.XLSX) return Promise.resolve(window.XLSX);
-  if (sheetJsPromise) return sheetJsPromise;
-
-  sheetJsPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
-    script.async = true;
-    script.onload = () => {
-      if (window.XLSX) resolve(window.XLSX);
-      else reject(new Error('Không khởi tạo được thư viện Excel.'));
-    };
-    script.onerror = () => reject(new Error('Không thể tải thư viện Excel.'));
-    document.head.appendChild(script);
-  });
-
-  return sheetJsPromise;
-}
-
-async function exportRowsToExcelFile(filenameBase, sheetName, metaRows, headerRow, dataRows) {
-  const allRows = [...metaRows, [], headerRow, ...dataRows];
-  try {
-    const XLSX = await loadSheetJS();
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.aoa_to_sheet(allRows);
-    ws['!cols'] = [
-      { wch: 8 },
-      { wch: 48 },
-      { wch: 48 },
-      { wch: 32 }
-    ];
-    XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
-    XLSX.writeFile(wb, `${filenameBase}.xlsx`);
-    showToast(`Đã tải xuống tệp Excel (${filenameBase}.xlsx).`, 'success');
-  } catch (err) {
-    console.warn('Chuyển sang xuất CSV UTF-8 BOM do không tải được SheetJS:', err);
-    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const csvLines = allRows.map(row => row.map(esc).join(',')).join('\n');
-    const blob = new Blob(['\uFEFF' + csvLines], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${filenameBase}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showToast(`Đã tải xuống tệp bảng tính (${filenameBase}.csv).`, 'success');
-  }
-}
-
-async function downloadSubmittedTranslationExcel(versionId) {
-  const sub = state.forwardSubmissions.find(x => x.id === versionId);
-  if (!sub) {
-    showToast('Không tìm thấy bản dịch đã gửi để tải xuống.', 'error');
-    return;
-  }
-
-  const orderedIds = getOrderedItemIds();
-  const totalCount = sub.totalCount ?? orderedIds.length;
-  const completedCount = sub.completedCount ?? orderedIds.filter(id => ((sub.snapshot && sub.snapshot[id] && sub.snapshot[id].text) || '').trim().length > 0).length;
-  if (completedCount < totalCount) {
-    showToast('Chỉ được tải Excel đối với bản dịch đã hoàn thành đầy đủ tất cả các mục.', 'error');
-    return;
-  }
-
-  const sentTime = formatSavedTime(sub.serverTimestamp || sub.submittedAt) || '—';
-  const senderDisplayName = getSubmissionDisplayName(sub);
-  const metaRows = [
-    ['BẢN DỊCH XUÔI ĐÃ GỬI BACK-PAQ-10', ''],
-    ['Người gửi', `${senderDisplayName}${sub.submittedByEmail ? ` (${sub.submittedByEmail})` : ''}`],
-    ['Thời gian gửi', sentTime],
-    ['Tiến độ hoàn thành', `${completedCount}/${totalCount} mục`]
-  ];
-
-  const headerRow = ['STT', 'TIẾNG ANH', 'TIẾNG VIỆT', 'GHI CHÚ'];
-  const dataRows = orderedIds.map((id, idx) => {
-    const item = state.items[id] || {};
-    const snapItem = (sub.snapshot && sub.snapshot[id]) || { text: '', note: '' };
-    return [
-      idx + 1,
-      toSentenceCase(stripLeadingNumber(item.source || '')),
-      stripLeadingNumber(snapItem.text || ''),
-      snapItem.note || ''
-    ];
-  });
-
-  const safeName = String(senderDisplayName || 'DichXuoi').replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 28);
-  const dateStamp = (sub.submittedAt || new Date().toISOString()).slice(0, 10);
-  await exportRowsToExcelFile(`BanDichXuoi_${safeName}_${dateStamp}`, 'BanDichXuoi', metaRows, headerRow, dataRows);
-}
-
-// ============================================================================
-// 6. MODALS, XEM BẢN GỐC, XEM BẢN ĐÃ GỬI & TIỆN ÍCH GIAO DIỆN
-// ============================================================================
-function renderSubmissionBadge() {
-  const history = state.forwardSubmissions;
-  if (history.length > 0) {
-    const latestTime = formatSavedTime(history[0].serverTimestamp || history[0].submittedAt);
-    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">✓ Đã gửi ${history.length} bản (mới nhất: ${latestTime})</span>`;
-  }
-  return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-50 text-amber-800 border border-amber-200">Chưa gửi cho Điều phối viên</span>`;
-}
-
-function renderFilterBar() {
-  const orderedIds = getOrderedItemIds();
-  const totalCount = orderedIds.length;
-  const myKey = getMyTranslatorKey();
-  const unfinishedCount = orderedIds.filter(id => !(getSavedForwardEntry(myKey, id).text || '').trim()).length;
-  const filters = [
-    { key: 'ALL', label: `Tất cả (${totalCount})` },
-    { key: 'UNFINISHED', label: `Chưa hoàn thành (${unfinishedCount})` }
-  ];
-  return `
-    <div class="flex flex-wrap items-center gap-2">
-      ${filters.map(f => `
-        <button onclick="setFilter('${f.key}')" class="px-3.5 py-1.5 text-sm font-medium rounded-lg transition ${
-          state.filterGroup === f.key
-            ? 'bg-sky-500 text-white shadow-sm'
-            : 'bg-white border border-sky-200 text-sky-800 hover:bg-sky-50'
-        }">
-          ${f.label}
-        </button>
-      `).join('')}
-    </div>
-  `;
-}
-
-function getFilteredForwardItemIds() {
-  const q = (state.searchQuery || '').trim().toLowerCase();
-  const myKey = getMyTranslatorKey();
-  return getOrderedItemIds().filter(id => {
-    const item = state.items[id];
-    const savedText = getSavedForwardEntry(myKey, id).text || '';
-    if (state.filterGroup === 'UNFINISHED' && savedText.trim()) return false;
-    if (!q) return true;
-    return (item.source || '').toLowerCase().includes(q) || savedText.toLowerCase().includes(q);
-  });
-}
-
 function setFilter(f) {
   state.filterGroup = f;
   renderForwardPage();
 }
 
+function getFilteredForwardItemIds() {
+  return getOrderedItemIds().filter(id => {
+    const val = (getForwardFieldValue(id, 'text') || '').trim();
+    if (state.filterGroup === 'UNFINISHED' && val) return false;
+    return true;
+  });
+}
+
+function renderSubmissionBadge() {
+  if (state.mySubmissions.length > 0) {
+    const latestTime = formatSavedTime(state.mySubmissions[0].serverTimestamp || state.mySubmissions[0].submittedAt);
+    return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">✓ Đã gửi ${state.mySubmissions.length} bản (mới nhất: ${latestTime})</span>`;
+  }
+  return `<span class="inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-50 text-amber-800 border border-amber-200">Chưa gửi cho Điều phối viên</span>`;
+}
+
+function renderForwardPage() {
+  const main = document.getElementById('app-content');
+  if (!main || !state.currentUser) return;
+
+  const orderedIds = getOrderedItemIds();
+  const total = orderedIds.length;
+  const completed = orderedIds.filter(id => (getForwardFieldValue(id, 'text') || '').trim().length > 0).length;
+  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const unfinishedCount = total - completed;
+  const filteredIds = getFilteredForwardItemIds();
+  const submitted = state.mySubmissions.length > 0;
+  const isAllDone = total > 0 && completed >= total;
+
+  const rowsHtml = filteredIds.map(id => {
+    const item = state.items[id];
+    const stt = orderedIds.indexOf(id) + 1;
+    const viVal = getForwardFieldValue(id, 'text');
+    const noteVal = getForwardFieldValue(id, 'note');
+    const isDone = (viVal || '').trim().length > 0;
+
+    return `
+      <tr class="border-b border-sky-200 hover:bg-sky-50/30 transition">
+        <td class="border-r border-sky-200 px-2 py-2.5 text-center align-middle w-14 bg-sky-50/40 select-none">
+          <span id="row-num-${item.id}" class="text-xs font-bold ${isDone ? 'text-emerald-700' : 'text-slate-500'}">${stt}</span>
+        </td>
+        <td class="border-r border-sky-200 px-3.5 py-2.5 text-left align-middle w-[35%] bg-sky-50/20 text-sm sm:text-base leading-relaxed text-sky-950 whitespace-pre-wrap">${escapeHtml(toSentenceCase(stripLeadingNumber(item.source)))}</td>
+        <td onclick="focusCellTextarea(this)" class="border-r border-sky-200 px-3 py-2 text-left align-middle w-[40%] bg-white cursor-text focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
+          <textarea
+            rows="1"
+            aria-label="Tiếng Việt mục ${stt}"
+            data-bind-forward="${item.id}:text"
+            oninput="updateForwardField('${item.id}', 'text', this.value); autoResizeTextarea(this)"
+            onblur="flushAutoSaveForwardDrafts()"
+            class="block w-full bg-transparent text-left text-sm sm:text-base leading-relaxed text-sky-950 outline-none resize-none overflow-hidden"
+          >${escapeHtml(viVal)}</textarea>
+        </td>
+        <td onclick="focusCellTextarea(this)" class="px-3 py-2 text-left align-middle bg-white cursor-text focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
+          <textarea
+            rows="1"
+            aria-label="Ghi chú mục ${stt}"
+            data-bind-forward="${item.id}:note"
+            oninput="updateForwardField('${item.id}', 'note', this.value); autoResizeTextarea(this)"
+            onblur="flushAutoSaveForwardDrafts()"
+            class="block w-full bg-transparent text-left text-sm sm:text-base leading-relaxed text-slate-700 outline-none resize-none overflow-hidden"
+          >${escapeHtml(noteVal)}</textarea>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  main.innerHTML = `
+    <div class="space-y-4">
+      <div class="bg-white rounded-2xl px-5 py-3.5 border border-sky-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <h2 class="text-lg font-bold text-sky-950">Dịch xuôi</h2>
+          <span id="forward-progress-badge" class="px-2.5 py-0.5 text-sm font-bold rounded-full bg-sky-100 text-sky-800 border border-sky-200">
+            ${completed}/${total} (${percent}%)
+          </span>
+          <span id="auto-save-status" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <span>Đã tự động lưu</span>
+          </span>
+          ${renderSubmissionBadge()}
+        </div>
+
+        <div class="flex items-center gap-2 flex-wrap">
+          <button type="button" onclick="openOriginalPreviewModal()" class="px-3.5 py-2 text-sm font-semibold rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 shadow-sm transition">
+            Xem bản gốc
+          </button>
+          <button type="button" onclick="openSubmittedModal()" class="px-3.5 py-2 text-sm font-semibold rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shadow-sm transition">
+            Xem bản đã gửi
+          </button>
+          <button id="btn-submit-forward" type="button" onclick="confirmSubmitForwardTranslation()" title="${isAllDone ? 'Gửi toàn bộ bản dịch cho Điều phối viên' : 'Cần hoàn thành tất cả các mục trước khi gửi'}" class="px-4 py-2 text-sm font-bold rounded-xl shadow-sm transition ${isAllDone ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-600'}">
+            ${submitted ? 'Gửi bản dịch mới' : 'Gửi bản dịch'}
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" onclick="setFilter('ALL')" class="px-3.5 py-1.5 text-sm font-semibold rounded-xl border transition ${
+          state.filterGroup === 'ALL'
+            ? 'bg-sky-500 text-white border-sky-600 shadow-sm'
+            : 'bg-white border-sky-200 text-sky-900 hover:bg-sky-50'
+        }">
+          Tất cả (${total})
+        </button>
+        <button type="button" onclick="setFilter('UNFINISHED')" class="px-3.5 py-1.5 text-sm font-semibold rounded-xl border transition ${
+          state.filterGroup === 'UNFINISHED'
+            ? 'bg-sky-500 text-white border-sky-600 shadow-sm'
+            : 'bg-white border-sky-200 text-sky-900 hover:bg-sky-50'
+        }">
+          Chưa hoàn thành (${unfinishedCount})
+        </button>
+      </div>
+
+      ${filteredIds.length === 0 ? `
+        <div class="bg-white rounded-2xl p-8 text-center text-base text-slate-500 border border-sky-200 shadow-sm">
+          Không có mục nào khớp với bộ lọc hiện tại.
+        </div>
+      ` : `
+        <div class="bg-white rounded-2xl border border-sky-200 shadow-sm overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full border-collapse table-fixed min-w-[780px]">
+              <thead>
+                <tr class="bg-sky-100/80 text-sky-950 border-b border-sky-200 text-xs sm:text-sm uppercase tracking-wider font-bold">
+                  <th class="border-r border-sky-200 px-2 py-3 text-center align-middle w-14">STT</th>
+                  <th class="border-r border-sky-200 px-3.5 py-3 text-left align-middle w-[35%]">TIẾNG ANH</th>
+                  <th class="border-r border-sky-200 px-3.5 py-3 text-left align-middle w-[40%]">TIẾNG VIỆT</th>
+                  <th class="px-3.5 py-3 text-left align-middle">GHI CHÚ</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `}
+    </div>
+  `;
+
+  // Tự động co chiều cao tất cả các ô textarea vừa khít nội dung để căn giữa chiều dọc chuẩn
+  requestAnimationFrame(() => {
+    document.querySelectorAll('#app-content textarea[data-bind-forward]').forEach(autoResizeTextarea);
+  });
+}
+
+// ============================================================================
+// 8. HỘP THOẠI XEM BẢN GỐC, XEM BẢN ĐÃ GỬI & XUẤT EXCEL
+// ============================================================================
 function openModal(id) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -1352,21 +1345,33 @@ function openOriginalPreviewModal() {
   openModal('original-preview-modal');
 }
 
-function buildSubmittedListHTML(submissionsList) {
-  const list = Array.isArray(submissionsList) ? submissionsList : [];
-  if (list.length === 0) {
-    return `
+function getSubmissionDisplayName(sub) {
+  if (!sub) return 'Người dịch xuôi';
+  const degree = sub.submittedByDegree || (state.currentUser && state.currentUser.degree) || '';
+  return formatFullNameWithDegree(sub.submittedBy || '', degree) || sub.submittedByEmail || 'Người dịch xuôi';
+}
+
+function renderSubmittedModalContent() {
+  const titleEl = document.getElementById('submitted-preview-modal-title');
+  const bodyEl = document.getElementById('submitted-preview-modal-body');
+  if (!bodyEl) return;
+  if (titleEl) titleEl.textContent = 'Lịch sử bản dịch xuôi đã gửi của tôi';
+
+  const list = state.mySubmissions;
+  if (!list || list.length === 0) {
+    bodyEl.innerHTML = `
       <div class="bg-white p-8 rounded-xl border border-sky-200 text-center space-y-2 max-w-2xl mx-auto">
         <div class="text-base font-bold text-sky-950">Bản dịch xuôi đã gửi</div>
-        <p class="text-sm text-amber-700">Chưa có bản dịch nào được gửi cho Điều phối viên.</p>
+        <p class="text-sm text-amber-700">Bạn chưa gửi bản dịch nào cho Điều phối viên.</p>
       </div>
     `;
+    return;
   }
 
   const orderedIds = getOrderedItemIds();
   const totalVersions = list.length;
 
-  return `
+  bodyEl.innerHTML = `
     <div class="space-y-4">
       <div class="text-xs font-semibold text-sky-800">
         Tổng cộng ${totalVersions} bản đã gửi (sắp xếp từ mới tới cũ)
@@ -1393,27 +1398,25 @@ function buildSubmittedListHTML(submissionsList) {
             : '<span class="text-slate-400">—</span>';
 
           return `
-            <tr class="border-b border-sky-100 hover:bg-sky-50/40">
-              <td class="py-2.5 px-3 font-bold text-sky-900 align-middle w-14 text-center">${idx + 1}</td>
-              <td class="py-2.5 px-3 text-left text-slate-700 align-middle w-[35%] whitespace-pre-wrap">${referenceText}</td>
-              <td class="py-2.5 px-3 text-left text-sky-950 font-medium align-middle w-[38%] whitespace-pre-wrap">${translatedText}</td>
-              <td class="py-2.5 px-3 text-left text-slate-600 align-middle whitespace-pre-wrap">${noteText}</td>
+            <tr class="border-b border-sky-200 hover:bg-sky-50/40">
+              <td class="border-r border-sky-200 py-2.5 px-3 font-bold text-sky-900 align-middle w-14 text-center bg-sky-50/30">${idx + 1}</td>
+              <td class="border-r border-sky-200 py-2.5 px-3 text-slate-700 text-left align-middle w-[35%] whitespace-pre-wrap">${referenceText}</td>
+              <td class="border-r border-sky-200 py-2.5 px-3 text-sky-950 font-medium text-left align-middle w-[38%] whitespace-pre-wrap">${translatedText}</td>
+              <td class="py-2.5 px-3 text-slate-700 text-left align-middle whitespace-pre-wrap">${noteText}</td>
             </tr>
           `;
         }).join('');
 
         return `
-          <details ${isLatest ? 'open' : ''} class="bg-white rounded-xl border ${isLatest ? 'border-sky-300' : 'border-sky-200'} shadow-sm overflow-hidden">
-            <summary class="cursor-pointer list-none px-5 py-3.5 bg-sky-50/70 hover:bg-sky-100/70 flex flex-wrap items-center justify-between gap-2 transition">
+          <details ${isLatest ? 'open' : ''} class="bg-white rounded-2xl border ${isLatest ? 'border-sky-300' : 'border-sky-200'} shadow-sm overflow-hidden">
+            <summary class="cursor-pointer list-none px-5 py-3.5 bg-sky-100/70 hover:bg-sky-100 flex flex-wrap items-center justify-between gap-2 transition">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="px-2.5 py-0.5 rounded-lg text-xs font-bold ${isLatest ? 'bg-sky-500 text-white' : 'bg-sky-100 text-sky-900'}">
+                <span class="px-2.5 py-0.5 rounded-lg text-xs font-bold ${isLatest ? 'bg-sky-500 text-white' : 'bg-white text-sky-900 border border-sky-200'}">
                   Bản #${versionNum}${isLatest ? ' • Mới nhất' : ''}
                 </span>
                 <span class="text-sm font-bold text-sky-950">${escapeHtml(getSubmissionDisplayName(sub))}</span>
                 ${sub.submittedByEmail ? `<span class="text-xs font-mono text-sky-700">(${escapeHtml(sub.submittedByEmail)})</span>` : ''}
-                <span class="text-xs text-slate-600">
-                  • Lúc: <strong class="text-sky-900">${displayTime}</strong>
-                </span>
+                <span class="text-xs text-slate-600">• Lúc: <strong class="text-sky-900">${displayTime}</strong></span>
               </div>
               <div class="flex items-center gap-2 flex-wrap">
                 ${isComplete ? `
@@ -1426,14 +1429,14 @@ function buildSubmittedListHTML(submissionsList) {
                 </span>
               </div>
             </summary>
-            <div class="overflow-x-auto border-t border-sky-100">
+            <div class="overflow-x-auto border-t border-sky-200">
               <table class="w-full border-collapse text-sm">
                 <thead>
-                  <tr class="bg-sky-50/50 text-sky-900 border-b border-sky-200 text-xs uppercase tracking-wider">
-                    <th class="py-2.5 px-3 text-center w-14">STT</th>
-                    <th class="py-2.5 px-3 text-left">TIẾNG ANH</th>
-                    <th class="py-2.5 px-3 text-left">TIẾNG VIỆT</th>
-                    <th class="py-2.5 px-3 text-left">GHI CHÚ</th>
+                  <tr class="bg-sky-100/80 text-sky-950 border-b border-sky-200 text-xs uppercase tracking-wider font-bold">
+                    <th class="border-r border-sky-200 py-2.5 px-3 text-center align-middle w-14">STT</th>
+                    <th class="border-r border-sky-200 py-2.5 px-3 text-left align-middle">TIẾNG ANH</th>
+                    <th class="border-r border-sky-200 py-2.5 px-3 text-left align-middle">TIẾNG VIỆT</th>
+                    <th class="py-2.5 px-3 text-left align-middle">GHI CHÚ</th>
                   </tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
@@ -1446,155 +1449,98 @@ function buildSubmittedListHTML(submissionsList) {
   `;
 }
 
-function renderSubmittedModalContent() {
-  const titleEl = document.getElementById('submitted-preview-modal-title');
-  const bodyEl = document.getElementById('submitted-preview-modal-body');
-  if (!bodyEl) return;
-  if (titleEl) titleEl.textContent = 'Lịch sử bản dịch xuôi đã gửi của tôi';
-  bodyEl.innerHTML = buildSubmittedListHTML(state.forwardSubmissions);
-}
-
 function openSubmittedModal() {
   renderSubmittedModalContent();
   openModal('submitted-preview-modal');
 }
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
+function loadSheetJS() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  if (sheetJsPromise) return sheetJsPromise;
 
-function escapeAttr(str) {
-  return String(str || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-}
-
-function showToast(message, type = 'info') {
-  const container = document.getElementById('toast-container');
-  if (!container) return;
-  const colors = {
-    success: 'bg-emerald-600 text-white',
-    error: 'bg-rose-600 text-white',
-    info: 'bg-sky-700 text-white'
-  };
-  const toast = document.createElement('div');
-  toast.className = `pointer-events-auto px-4 py-2.5 rounded-xl shadow-lg text-sm font-medium transition-all duration-300 ${colors[type] || colors.info}`;
-  toast.textContent = message;
-  container.appendChild(toast);
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    setTimeout(() => toast.remove(), 300);
-  }, 4500);
-}
-
-// ============================================================================
-// 7. HIỂN THỊ GIAO DIỆN BẢNG DỊCH XUÔI
-// ============================================================================
-function renderForwardPage() {
-  const main = document.getElementById('app-content');
-  if (!main || !state.currentUser) return;
-
-  const myKey = getMyTranslatorKey();
-  const p = calcForwardProgress(myKey);
-  const filteredIds = getFilteredForwardItemIds();
-  const submitted = state.forwardSubmissions.length > 0;
-  const isAllDone = p.total > 0 && p.completed >= p.total;
-
-  main.innerHTML = `
-    <div class="space-y-4">
-      <div class="bg-white rounded-2xl px-5 py-3.5 border border-sky-100 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2.5 flex-wrap">
-          <h2 class="text-lg font-bold text-sky-950">Dịch xuôi</h2>
-          <span id="forward-progress-badge" class="px-2.5 py-0.5 text-sm font-bold rounded-full bg-sky-100 text-sky-800 border border-sky-200">
-            ${p.completed}/${p.total} (${p.percent}%)
-          </span>
-          ${renderSubmissionBadge()}
-        </div>
-        <div class="flex items-center gap-2 flex-wrap">
-          <span id="auto-save-status" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200">
-            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>Đã tự động lưu</span>
-          </span>
-          <button type="button" onclick="openOriginalPreviewModal()" class="px-3.5 py-2 text-sm font-semibold rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 shadow-sm transition">
-            Xem bản gốc
-          </button>
-          <button type="button" onclick="openSubmittedModal()" class="px-3.5 py-2 text-sm font-semibold rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shadow-sm transition">
-            Xem bản đã gửi
-          </button>
-          <button id="btn-submit-forward" type="button" onclick="confirmSubmitForwardTranslation()" title="${isAllDone ? 'Gửi toàn bộ bản dịch cho Điều phối viên' : 'Cần hoàn thành tất cả các mục trước khi gửi'}" class="px-4 py-2 text-sm font-bold rounded-xl shadow-sm transition ${isAllDone ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-600'}">
-            ${submitted ? 'Gửi bản dịch mới' : 'Gửi bản dịch'}
-          </button>
-        </div>
-      </div>
-
-      ${renderFilterBar()}
-
-      ${filteredIds.length === 0 ? `
-        <div class="bg-white rounded-2xl p-6 text-center text-base text-slate-500 border border-sky-100">Không có mục nào khớp với bộ lọc hiện tại.</div>
-      ` : `
-        <div class="bg-white rounded-2xl border border-slate-300 shadow-sm overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full min-w-[780px] border-collapse table-fixed">
-              <thead>
-                <tr class="bg-sky-100/90 text-sky-950 text-xs sm:text-sm font-bold uppercase tracking-wide border-b border-slate-300">
-                  <th class="w-14 py-3 px-2 text-center border-r border-slate-300 bg-slate-100 text-slate-600">STT</th>
-                  <th class="w-[34%] py-3 px-3.5 text-left border-r border-slate-300">TIẾNG ANH</th>
-                  <th class="w-[40%] py-3 px-3.5 text-left border-r border-slate-300">TIẾNG VIỆT</th>
-                  <th class="w-[26%] py-3 px-3.5 text-left">GHI CHÚ</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-slate-300 text-sm sm:text-base">
-                ${filteredIds.map(id => {
-                  const item = state.items[id];
-                  const itemNo = getItemOrdinal(id);
-                  const currentText = getForwardFieldValue(id, 'text');
-                  const isDone = currentText.trim().length > 0;
-                  return `
-                    <tr data-forward-row="${id}" class="bg-white hover:bg-sky-50/30 transition-colors">
-                      <td class="py-2.5 px-2 text-center align-middle border-r border-slate-300 bg-slate-50/90 select-none">
-                        <div id="row-num-${id}" class="text-xs font-bold ${isDone ? 'text-emerald-700' : 'text-slate-500'}">${itemNo}</div>
-                      </td>
-                      <td class="py-2.5 px-3.5 text-left align-middle border-r border-slate-300 bg-slate-50/40 text-sky-950 leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(toSentenceCase(stripLeadingNumber(item.source)))}</td>
-                      <td onclick="this.querySelector('textarea')?.focus()" class="p-0 text-left align-middle border-r border-slate-300 cursor-text focus-within:bg-sky-50/40 focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
-                        <textarea
-                          rows="1"
-                          data-bind-forward="${id}:text"
-                          oninput="updateForwardField('${id}', 'text', this.value); autoResizeTextarea(this)"
-                          onblur="flushAutoSaveForwardDrafts()"
-                          class="w-full px-3 py-2.5 text-left text-sm sm:text-base leading-relaxed bg-transparent text-sky-950 focus:outline-none resize-none overflow-hidden block"
-                        >${escapeHtml(currentText)}</textarea>
-                      </td>
-                      <td onclick="this.querySelector('textarea')?.focus()" class="p-0 text-left align-middle cursor-text focus-within:bg-sky-50/40 focus-within:ring-2 focus-within:ring-inset focus-within:ring-sky-400">
-                        <textarea
-                          rows="1"
-                          data-bind-forward="${id}:note"
-                          oninput="updateForwardField('${id}', 'note', this.value); autoResizeTextarea(this)"
-                          onblur="flushAutoSaveForwardDrafts()"
-                          class="w-full px-3 py-2.5 text-left text-sm sm:text-base leading-relaxed bg-transparent text-slate-700 focus:outline-none resize-none overflow-hidden block"
-                        >${escapeHtml(getForwardFieldValue(id, 'note'))}</textarea>
-                      </td>
-                    </tr>
-                  `;
-                }).join('')}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `}
-    </div>
-  `;
-
-  main.querySelectorAll('textarea[data-bind-forward]').forEach(ta => {
-    ta.style.height = 'auto';
-    ta.style.height = `${ta.scrollHeight}px`;
+  sheetJsPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.XLSX) resolve(window.XLSX);
+      else reject(new Error('Không khởi tạo được thư viện Excel.'));
+    };
+    script.onerror = () => reject(new Error('Không thể tải thư viện Excel.'));
+    document.head.appendChild(script);
   });
+
+  return sheetJsPromise;
+}
+
+async function downloadSubmittedTranslationExcel(versionId) {
+  const sub = state.mySubmissions.find(x => x.id === versionId);
+  if (!sub) {
+    showToast('Không tìm thấy bản dịch đã gửi để tải xuống.', 'error');
+    return;
+  }
+
+  const orderedIds = getOrderedItemIds();
+  const totalCount = sub.totalCount ?? orderedIds.length;
+  const completedCount = sub.completedCount ?? orderedIds.filter(id => ((sub.snapshot && sub.snapshot[id] && sub.snapshot[id].text) || '').trim().length > 0).length;
+  if (completedCount < totalCount) {
+    showToast('Chỉ được tải Excel đối với bản dịch đã hoàn thành đầy đủ tất cả các mục.', 'error');
+    return;
+  }
+
+  const sentTime = formatSavedTime(sub.serverTimestamp || sub.submittedAt) || '—';
+  const senderDisplayName = getSubmissionDisplayName(sub);
+  const metaRows = [
+    ['BẢN DỊCH XUÔI ĐÃ GỬI BACK-PAQ-10', ''],
+    ['Người dịch', `${senderDisplayName}${sub.submittedByEmail ? ` (${sub.submittedByEmail})` : ''}`],
+    ['Thời gian gửi', sentTime],
+    ['Tiến độ hoàn thành', `${completedCount}/${totalCount} mục`]
+  ];
+
+  const headerRow = ['STT', 'TIẾNG ANH', 'TIẾNG VIỆT', 'GHI CHÚ'];
+  const dataRows = orderedIds.map((id, idx) => {
+    const item = state.items[id] || {};
+    const snapItem = (sub.snapshot && sub.snapshot[id]) || { text: '', note: '' };
+    return [
+      idx + 1,
+      toSentenceCase(stripLeadingNumber(item.source || '')),
+      stripLeadingNumber(snapItem.text || ''),
+      snapItem.note || ''
+    ];
+  });
+
+  const allRows = [...metaRows, [], headerRow, ...dataRows];
+  const safeName = String(senderDisplayName || 'DichXuoi').replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 28);
+  const dateStamp = (sub.submittedAt || new Date().toISOString()).slice(0, 10);
+  const filenameBase = `BanDichXuoi_${safeName}_${dateStamp}`;
+
+  try {
+    const XLSX = await loadSheetJS();
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet(allRows);
+    ws['!cols'] = [{ wch: 8 }, { wch: 48 }, { wch: 48 }, { wch: 32 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'BanDichXuoi');
+    XLSX.writeFile(wb, `${filenameBase}.xlsx`);
+    showToast(`Đã tải xuống tệp Excel (${filenameBase}.xlsx).`, 'success');
+  } catch (err) {
+    console.warn('Chuyển sang xuất CSV UTF-8 BOM:', err);
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csvLines = allRows.map(row => row.map(esc).join(',')).join('\n');
+    const blob = new Blob(['\uFEFF' + csvLines], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${filenameBase}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast(`Đã tải xuống tệp bảng tính (${filenameBase}.csv).`, 'success');
+  }
 }
 
 // ============================================================================
-// 8. ĐĂNG KÝ SỰ KIỆN WINDOW & KHỞI CHẠY
+// 9. ĐĂNG KÝ SỰ KIỆN TOÀN CỤC & KHỞI CHẠY
 // ============================================================================
 Object.assign(window, {
   handleGoogleLogin,
@@ -1608,6 +1554,7 @@ Object.assign(window, {
   updateForwardField,
   flushAutoSaveForwardDrafts,
   autoResizeTextarea,
+  focusCellTextarea,
   confirmSubmitForwardTranslation,
   downloadSubmittedTranslationExcel,
   openOriginalPreviewModal,
